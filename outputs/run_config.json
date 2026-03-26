@@ -1,0 +1,63 @@
+{
+  "env": {
+    "env_id": "SuperMarioBros-1-1-v0",
+    "env_ids": [
+      "SuperMarioBros-1-1-v0",
+      "SuperMarioBros-2-1-v0",
+      "SuperMarioBros-4-1-v0",
+      "SuperMarioBros-8-4-v0"
+    ],
+    "envs_per_eval": 4,
+    "action_mode": "simple",
+    "stack_frames": 4,
+    "frame_width": 84,
+    "frame_height": 84,
+    "grayscale": true,
+    "normalize": true,
+    "frame_skip": 4,
+    "render": false,
+    "render_best_only": true,
+    "render_all_agents": false,
+    "max_episode_steps": 4500,
+    "seed": 42
+  },
+  "reward": {
+    "progress_weight": 2.0,
+    "score_weight": 0.01,
+    "survival_weight": -0.01,
+    "stillness_penalty": -0.1,
+    "death_penalty": -120.0,
+    "life_loss_penalty": -60.0,
+    "finish_bonus": 400.0,
+    "transition_penalty": -2.0,
+    "transition_reset_dx_threshold": -50.0,
+    "transition_min_segment_advance": 40.0,
+    "left_movement_penalty": -0.02,
+    "jump_bonus": 0.1,
+    "max_abs_reward": 500.0,
+    "stillness_window": 20
+  },
+  "population": {
+    "population_size": 400,
+    "generations": 200,
+    "elite_fraction": 0.1,
+    "selection_top_fraction": 0.3,
+    "mutation_rate": 0.12,
+    "mutation_std": 0.05,
+    "crossover_rate": 0.8,
+    "early_stop_weak_agents": true,
+    "weak_agent_min_steps": 350,
+    "weak_agent_min_distance": 120.0
+  },
+  "logging": {
+    "output_dir": "outputs",
+    "checkpoints_dir": "outputs/checkpoints",
+    "logs_dir": "outputs/logs",
+    "plots_dir": "outputs/plots",
+    "videos_dir": "outputs/videos",
+    "save_videos": true,
+    "video_top_k_agents": 10,
+    "save_best_every_generation": true
+  },
+  "device": "cuda"
+}
