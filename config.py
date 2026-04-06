@@ -34,7 +34,8 @@ class EnvConfig:
 @dataclass
 class RewardConfig:
     progress_weight: float = 2.0
-    score_weight: float = 0.01
+    # Keep score reward small and positive-only in shaping logic.
+    score_weight: float = 0.005
     # Per-step shaping. This used to be a positive "survival" reward, which can
     # create a local optimum where agents prefer to stall or die early after
     # collecting some progress. Keep it as a small time penalty instead.
@@ -48,18 +49,24 @@ class RewardConfig:
     finish_bonus: float = 400.0
     # Applied when x_pos appears to reset sharply (common in multi-room levels).
     # Helps prevent agents from exploiting room transitions to farm progress.
-    transition_penalty: float = -2.0
+    transition_penalty: float = 0.0
     # Threshold (in x_pos units) to detect a room/warp reset.
     transition_reset_dx_threshold: float = -50.0
     # Require making at least this much progress in a segment before counting it
     # toward global progress when a transition happens.
     transition_min_segment_advance: float = 40.0
-    left_movement_penalty: float = -0.02
+    left_movement_penalty: float = -0.05
     jump_bonus: float = 0.10
     # Reward clipping is applied per environment step; raise it so terminal
     # penalties/bonuses actually affect selection.
     max_abs_reward: float = 500.0
     stillness_window: int = 20
+    # Clip new-best-progress per step for mutation-stable dense shaping.
+    progress_clip: float = 15.0
+    # Treat tiny progress as idling to avoid local optima (jitter / jump-in-place).
+    idle_progress_epsilon: float = 0.1
+    # Cap left-movement penalty spikes from sudden transitions.
+    backward_dx_clip: float = 8.0
 
 
 @dataclass
@@ -74,6 +81,11 @@ class PopulationConfig:
     early_stop_weak_agents: bool = True
     weak_agent_min_steps: int = 350
     weak_agent_min_distance: float = 120.0
+    # Number of worker processes for parallel environment simulation.
+    # 1 keeps legacy sequential behavior.
+    num_workers: int = 1
+    # Start method for multiprocessing. "spawn" is safest with emulators.
+    mp_start_method: str = "spawn"
 
 
 @dataclass
@@ -149,6 +161,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--max-episode-steps", type=int, default=None)
     parser.add_argument("--frame-skip", type=int, default=None)
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="Parallel evaluation workers for environment simulation (default: 1).",
+    )
+    parser.add_argument(
+        "--mp-start-method",
+        type=str,
+        choices=["spawn", "fork", "forkserver"],
+        default=None,
+        help="Multiprocessing start method for rollout workers (default: spawn).",
+    )
     return parser.parse_args()
 
 
@@ -182,6 +207,10 @@ def apply_overrides(config: TrainConfig, args: argparse.Namespace) -> TrainConfi
         config.env.max_episode_steps = args.max_episode_steps
     if args.frame_skip is not None:
         config.env.frame_skip = args.frame_skip
+    if args.num_workers is not None:
+        config.population.num_workers = max(1, int(args.num_workers))
+    if args.mp_start_method is not None:
+        config.population.mp_start_method = args.mp_start_method
     if args.video_top_k is not None:
         config.logging.video_top_k_agents = max(1, args.video_top_k)
 

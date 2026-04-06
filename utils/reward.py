@@ -38,6 +38,7 @@ class RewardShaper:
         self._segment_best_x: float | None = None
         self._global_offset: float = 0.0
         self._best_global_progress: float | None = None
+        self._idle_steps: int = 0
 
     @staticmethod
     def extract_metrics(info: dict[str, Any]) -> dict[str, float]:
@@ -60,6 +61,7 @@ class RewardShaper:
         self._segment_best_x = None
         self._global_offset = 0.0
         self._best_global_progress = None
+        self._idle_steps = 0
 
     def _current_global_progress(self, curr_x: float) -> float:
         if self._segment_start_x is None:
@@ -116,36 +118,52 @@ class RewardShaper:
 
         curr_global_progress = self._current_global_progress(curr_x)
 
-        # Reward only *new* best global progress.
+        # Reward only *new* best global progress to prevent left-right farming.
         if self._best_global_progress is None:
             self._best_global_progress = curr_global_progress
         delta_best = max(0.0, curr_global_progress - self._best_global_progress)
         if curr_global_progress > self._best_global_progress:
             self._best_global_progress = curr_global_progress
 
-        progress_term = float(delta_best) * self.config.progress_weight
-        score_term = score_delta * self.config.score_weight
-        survival_term = self.config.survival_weight
+        # Progress reward is clipped for mutation stability:
+        # small behavior changes should create small reward changes.
+        progress_clip = float(getattr(self.config, "progress_clip", 15.0))
+        progress_term = float(np.clip(delta_best, 0.0, progress_clip)) * float(self.config.progress_weight)
+
+        # Keep score shaping tiny and positive-only so it cannot dominate progression.
+        score_term = float(max(0.0, score_delta)) * float(self.config.score_weight)
+
+        # Per-step time pressure (usually negative) discourages stalling.
+        survival_term = float(self.config.survival_weight)
 
         # Stillness should be based on global progress, not room-local x_pos.
         self.recent_positions.append(curr_global_progress)
         stillness_term = 0.0
-        if len(self.recent_positions) == self.recent_positions.maxlen:
-            movement_window = max(self.recent_positions) - min(self.recent_positions)
-            if movement_window < 2.0:
-                stillness_term = self.config.stillness_penalty
+        eps_progress = float(getattr(self.config, "idle_progress_epsilon", 0.1))
+        if delta_best <= eps_progress:
+            self._idle_steps += 1
+        else:
+            self._idle_steps = 0
+
+        idle_threshold = int(getattr(self.config, "stillness_window", 20))
+        if self._idle_steps >= idle_threshold:
+            # Ramp idling penalty smoothly as stalling continues.
+            ramp = min(3.0, 1.0 + (self._idle_steps - idle_threshold) / max(1, idle_threshold))
+            stillness_term = float(self.config.stillness_penalty) * ramp
 
         left_term = 0.0
         if dx < 0:
-            left_term = self.config.left_movement_penalty * abs(dx)
+            backward_clip = float(getattr(self.config, "backward_dx_clip", 8.0))
+            left_term = float(self.config.left_movement_penalty) * float(min(abs(dx), backward_clip))
 
+        # Disable jump shaping by default to avoid jump farming / oscillatory hacks.
         jump_term = 0.0
-        if curr["y_pos"] > prev["y_pos"] and dx > 0:
-            jump_term = self.config.jump_bonus
 
+        # Transition resets are already handled through global-progress stitching.
+        # Keep this term at 0 by default to avoid overfitting to specific level quirks.
         transition_term = 0.0
         if transition_reset:
-            transition_term = getattr(self.config, "transition_penalty", 0.0)
+            transition_term = float(getattr(self.config, "transition_penalty", 0.0))
 
         death_term = 0.0
         finish_term = 0.0

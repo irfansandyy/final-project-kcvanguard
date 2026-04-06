@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from dataclasses import replace
 from pathlib import Path
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+import copy
+import multiprocessing as mp
 import random
 from typing import Optional
 
@@ -13,10 +16,14 @@ from tqdm import tqdm
 from agent import PopulationAgent, sample_parents
 from config import TrainConfig
 from environment import MarioEnv
+from model import MarioCNNPolicy
+from utils.gym_noise_control import silence_gym_noise
 from utils.logging_utils import MetricsLogger
 from utils.plotting import save_training_plots
 from utils.reward import RewardShaper
 from utils.video import combine_parallel_episode_grid, save_gif
+
+silence_gym_noise()
 
 
 @dataclass
@@ -25,6 +32,161 @@ class EvalResult:
     distance: float
     survival: int
     reward_breakdown_avg: dict[str, float]
+
+
+@dataclass
+class EvalTask:
+    agent_idx: int
+    model_state_dict: dict[str, np.ndarray]
+    env_ids: list[str]
+    seeds: list[int]
+    env_config: object
+    reward_config: object
+    early_stop_weak_agents: bool
+    weak_agent_min_steps: int
+    weak_agent_min_distance: float
+    stack_frames: int
+    n_actions: int
+
+
+def _pool_worker_init() -> None:
+    # Avoid CPU oversubscription when many workers run Torch inference.
+    torch.set_num_threads(1)
+
+
+def _state_dict_to_numpy(state_dict: dict[str, torch.Tensor]) -> dict[str, np.ndarray]:
+    # Use NumPy payloads for IPC to avoid torch shared-memory FD passing overhead.
+    return {k: np.ascontiguousarray(v.detach().cpu().numpy()) for k, v in state_dict.items()}
+
+
+def _state_dict_from_numpy(state_dict: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
+    return {k: torch.from_numpy(v) for k, v in state_dict.items()}
+
+
+def _evaluate_single_rollout(
+    model: MarioCNNPolicy,
+    env_cfg: object,
+    reward_cfg: object,
+    early_stop_weak_agents: bool,
+    weak_agent_min_steps: int,
+    weak_agent_min_distance: float,
+    episode_seed: int,
+) -> EvalResult:
+    env = MarioEnv(env_cfg, reward_cfg)
+    state, _ = env.reset(seed=episode_seed)
+    done = False
+
+    total_reward = 0.0
+    prev_x: Optional[float] = None
+    segment_start_x: Optional[float] = None
+    segment_best_x: Optional[float] = None
+    global_offset: float = 0.0
+    best_global_progress: float = 0.0
+    steps = 0
+
+    reward_totals = {
+        "progress": 0.0,
+        "score": 0.0,
+        "survival": 0.0,
+        "stillness": 0.0,
+        "death": 0.0,
+        "left_penalty": 0.0,
+        "jump_bonus": 0.0,
+    }
+
+    while not done:
+        with torch.no_grad():
+            state_tensor = torch.as_tensor(state, dtype=torch.float32).unsqueeze(0)
+            logits = model(state_tensor)
+            action_idx = int(torch.argmax(logits, dim=1).item())
+
+        state, reward, done, info, breakdown = env.step(action_idx, render=False)
+
+        steps += 1
+        total_reward += reward
+
+        metrics = RewardShaper.extract_metrics(info)
+        curr_x = float(metrics.get("x_pos", 0.0))
+        if prev_x is None:
+            prev_x = curr_x
+            segment_start_x = curr_x
+            segment_best_x = curr_x
+
+        if segment_start_x is None:
+            segment_start_x = curr_x
+        if segment_best_x is None:
+            segment_best_x = curr_x
+
+        dx_raw = curr_x - prev_x
+        transition_reset = dx_raw < float(reward_cfg.transition_reset_dx_threshold)
+
+        segment_best_x = max(segment_best_x, curr_x)
+        if transition_reset:
+            segment_advance = float(segment_best_x - segment_start_x)
+            if segment_advance >= float(reward_cfg.transition_min_segment_advance):
+                global_offset += segment_advance
+            segment_start_x = curr_x
+            segment_best_x = curr_x
+
+        curr_global_progress = global_offset + (curr_x - segment_start_x)
+        best_global_progress = max(best_global_progress, curr_global_progress)
+        prev_x = curr_x
+
+        reward_totals["progress"] += breakdown.progress
+        reward_totals["score"] += breakdown.score
+        reward_totals["survival"] += breakdown.survival
+        reward_totals["stillness"] += breakdown.stillness
+        reward_totals["death"] += breakdown.death
+        reward_totals["left_penalty"] += breakdown.left_penalty
+        reward_totals["jump_bonus"] += breakdown.jump_bonus
+
+        if (
+            early_stop_weak_agents
+            and steps >= weak_agent_min_steps
+            and float(best_global_progress) < weak_agent_min_distance
+        ):
+            break
+
+    env.close()
+
+    avg_breakdown = {k: v / max(1, steps) for k, v in reward_totals.items()}
+    return EvalResult(
+        reward=float(total_reward),
+        distance=float(best_global_progress),
+        survival=steps,
+        reward_breakdown_avg=avg_breakdown,
+    )
+
+
+def _evaluate_agent_task(task: EvalTask) -> tuple[int, EvalResult]:
+    model = MarioCNNPolicy(input_channels=task.stack_frames, n_actions=task.n_actions)
+    model.load_state_dict(_state_dict_from_numpy(task.model_state_dict))
+    model.eval()
+
+    env_results: list[EvalResult] = []
+    for env_j, env_id in enumerate(task.env_ids):
+        env_cfg = replace(task.env_config, env_id=env_id)
+        eval_result = _evaluate_single_rollout(
+            model=model,
+            env_cfg=env_cfg,
+            reward_cfg=task.reward_config,
+            early_stop_weak_agents=task.early_stop_weak_agents,
+            weak_agent_min_steps=task.weak_agent_min_steps,
+            weak_agent_min_distance=task.weak_agent_min_distance,
+            episode_seed=int(task.seeds[env_j]),
+        )
+        env_results.append(eval_result)
+
+    avg_result = EvalResult(
+        reward=float(np.mean([r.reward for r in env_results])),
+        distance=float(np.mean([r.distance for r in env_results])),
+        survival=int(np.mean([r.survival for r in env_results])),
+        reward_breakdown_avg={
+            k: float(np.mean([r.reward_breakdown_avg.get(k, 0.0) for r in env_results]))
+            for k in env_results[0].reward_breakdown_avg.keys()
+        },
+    )
+    return task.agent_idx, avg_result
 
 
 class EvolutionTrainer:
@@ -176,6 +338,116 @@ class EvolutionTrainer:
         )
         return eval_result, captured_frames
 
+    def _evaluate_population_parallel(
+        self,
+        population: list[PopulationAgent],
+        env_ids_for_generation: list[str],
+        generation: int,
+    ) -> list[EvalResult]:
+        pop_cfg = self.config.population
+        num_workers = max(1, int(pop_cfg.num_workers))
+        if num_workers <= 1:
+            serial_results: list[EvalResult] = []
+            eval_iter = tqdm(
+                range(len(population)),
+                desc=f"Generation {generation}/{self.config.population.generations}",
+                leave=False,
+            )
+            for agent_idx in eval_iter:
+                env_results: list[EvalResult] = []
+                for env_j, env_id in enumerate(env_ids_for_generation):
+                    episode_seed = int(self.config.env.seed + generation * 100_000 + agent_idx * 10 + env_j)
+                    eval_result, _ = self._evaluate_agent(
+                        population[agent_idx],
+                        force_render=False,
+                        capture_frames=False,
+                        episode_seed=episode_seed,
+                        env_id=env_id,
+                    )
+                    env_results.append(eval_result)
+                avg_result = EvalResult(
+                    reward=float(np.mean([r.reward for r in env_results])),
+                    distance=float(np.mean([r.distance for r in env_results])),
+                    survival=int(np.mean([r.survival for r in env_results])),
+                    reward_breakdown_avg={
+                        k: float(np.mean([r.reward_breakdown_avg.get(k, 0.0) for r in env_results]))
+                        for k in env_results[0].reward_breakdown_avg.keys()
+                    },
+                )
+                serial_results.append(avg_result)
+                eval_iter.set_postfix({"reward": f"{avg_result.reward:.2f}", "dist": f"{avg_result.distance:.1f}"})
+            eval_iter.close()
+            return serial_results
+
+        tasks: list[EvalTask] = []
+        for agent_idx, agent in enumerate(population):
+            seeds = [
+                int(self.config.env.seed + generation * 100_000 + agent_idx * 10 + env_j)
+                for env_j in range(len(env_ids_for_generation))
+            ]
+            tasks.append(
+                EvalTask(
+                    agent_idx=agent_idx,
+                    model_state_dict=_state_dict_to_numpy(agent.model.state_dict()),
+                    env_ids=list(env_ids_for_generation),
+                    seeds=seeds,
+                    env_config=copy.deepcopy(self.config.env),
+                    reward_config=copy.deepcopy(self.config.reward),
+                    early_stop_weak_agents=bool(pop_cfg.early_stop_weak_agents),
+                    weak_agent_min_steps=int(pop_cfg.weak_agent_min_steps),
+                    weak_agent_min_distance=float(pop_cfg.weak_agent_min_distance),
+                    stack_frames=int(self.config.env.stack_frames),
+                    n_actions=int(self.n_actions),
+                )
+            )
+
+        ctx = mp.get_context(pop_cfg.mp_start_method)
+        collected: list[Optional[EvalResult]] = [None] * len(population)
+
+        print(
+            f"Parallel rollout evaluation: workers={num_workers}, "
+            f"start_method={pop_cfg.mp_start_method}, envs_per_agent={len(env_ids_for_generation)}"
+        )
+
+        with ProcessPoolExecutor(
+            max_workers=num_workers,
+            mp_context=ctx,
+            initializer=_pool_worker_init,
+        ) as executor:
+            # Keep the process queue bounded to avoid excessive IPC objects/fds.
+            max_in_flight = max(num_workers * 2, 1)
+            next_task_idx = 0
+            in_flight = set()
+
+            while next_task_idx < len(tasks) and len(in_flight) < max_in_flight:
+                in_flight.add(executor.submit(_evaluate_agent_task, tasks[next_task_idx]))
+                next_task_idx += 1
+
+            progress = tqdm(
+                total=len(tasks),
+                desc=f"Generation {generation}/{self.config.population.generations}",
+                leave=False,
+            )
+
+            while in_flight:
+                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    agent_idx, result = fut.result()
+                    collected[agent_idx] = result
+                    progress.set_postfix({"reward": f"{result.reward:.2f}", "dist": f"{result.distance:.1f}"})
+                    progress.update(1)
+
+                while next_task_idx < len(tasks) and len(in_flight) < max_in_flight:
+                    in_flight.add(executor.submit(_evaluate_agent_task, tasks[next_task_idx]))
+                    next_task_idx += 1
+
+            progress.close()
+
+        missing = [idx for idx, item in enumerate(collected) if item is None]
+        if missing:
+            raise RuntimeError(f"Parallel evaluation failed for agent indices: {missing}")
+        return [item for item in collected if item is not None]
+
     @staticmethod
     def _fitness(result: EvalResult) -> float:
         return result.reward + 0.05 * result.distance + 0.01 * result.survival
@@ -226,40 +498,14 @@ class EvolutionTrainer:
 
             # For video/replay we pick a stable env to render from.
             active_env_id = env_ids_for_generation[0]
-            results: list[tuple[PopulationAgent, EvalResult]] = []
-            eval_iter = tqdm(
-                range(len(population)),
-                desc=f"Generation {generation}/{self.config.population.generations}",
-                leave=False,
+            eval_results = self._evaluate_population_parallel(
+                population=population,
+                env_ids_for_generation=env_ids_for_generation,
+                generation=generation,
             )
-
-            for agent_idx in eval_iter:
-                # Evaluate on multiple envs and average.
-                env_results: list[EvalResult] = []
-                for env_j, env_id in enumerate(env_ids_for_generation):
-                    episode_seed = int(self.config.env.seed + generation * 100_000 + agent_idx * 10 + env_j)
-                    eval_result, _ = self._evaluate_agent(
-                        population[agent_idx],
-                        force_render=False,
-                        capture_frames=False,
-                        episode_seed=episode_seed,
-                        env_id=env_id,
-                    )
-                    env_results.append(eval_result)
-
-                avg_result = EvalResult(
-                    reward=float(np.mean([r.reward for r in env_results])),
-                    distance=float(np.mean([r.distance for r in env_results])),
-                    survival=int(np.mean([r.survival for r in env_results])),
-                    reward_breakdown_avg={
-                        k: float(np.mean([r.reward_breakdown_avg.get(k, 0.0) for r in env_results]))
-                        for k in env_results[0].reward_breakdown_avg.keys()
-                    },
-                )
-                results.append((population[agent_idx], avg_result))
-                eval_iter.set_postfix({"reward": f"{avg_result.reward:.2f}", "dist": f"{avg_result.distance:.1f}"})
-
-            eval_iter.close()
+            results: list[tuple[PopulationAgent, EvalResult]] = [
+                (population[i], eval_results[i]) for i in range(len(population))
+            ]
 
             ranked = sorted(results, key=lambda pair: self._fitness(pair[1]), reverse=True)
             best_agent, best_result = ranked[0]

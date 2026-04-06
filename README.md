@@ -33,7 +33,7 @@ This project trains a population of agents to play NES Super Mario Bros with a C
 
 ## Setup
 
-### 1) Install dependencies
+### A) Install dependencies
 
 ```bash
 uv venv .venv
@@ -82,6 +82,26 @@ uv run python main.py \
   --save-videos \
   --video-top-k 10
 ```
+
+Parallel rollout run (process-based simulation workers):
+
+```bash
+uv run python main.py \
+  --generations 100 \
+  --population-size 200 \
+  --env-ids SuperMarioBros-1-1-v0,SuperMarioBros-2-1-v0,SuperMarioBros-4-1-v0,SuperMarioBros-8-4-v0 \
+  --envs-per-eval 2 \
+  --action-mode simple \
+  --num-workers 8 \
+  --mp-start-method spawn
+```
+
+Notes on parallel training:
+
+- Uses multiprocessing (not Python threads) for rollout simulation.
+- Each worker process creates independent Mario env instances.
+- Workers return per-agent evaluation results safely through process pipes/futures.
+- Evolutionary selection/mutation/crossover logic remains unchanged.
 
 Train across multiple levels to reduce overfitting (cycles one env per generation):
 
@@ -171,3 +191,66 @@ All reward weights are configurable in `config.py`.
   - Check `--env-id` and use a valid ID like `SuperMarioBros-8-4-v0`.
 - Very slow training
   - Disable rendering, reduce generations for smoke tests, reduce population for debugging.
+- `Too many open files` during parallel rollout
+  - Reduce `--num-workers` (for example `4` or `8`), and prefer `--mp-start-method spawn`.
+  - If needed, raise your shell file descriptor limit (`ulimit -n 4096`) before training.
+
+## Web Dashboard (Next.js + Flask)
+
+This repository now includes a full dashboard stack for running `.pt` inference in real time:
+
+- Frontend: `frontend/` (Next.js, pnpm)
+- Backend: `backend/` (Flask + Socket.IO)
+
+The dashboard supports:
+
+- loading model checkpoints (`.pt`, `.pth`)
+- selecting a `gym_super_mario_bros` level
+- selecting action mode (`full`, `right_only`, `simple`, `complex`)
+- running inference simulation and streaming live frames
+- displaying live telemetry (reward, cumulative reward, x position, score, timer, etc.)
+
+### 1) Install dependencies
+
+Use your active Python environment for backend dependencies:
+
+```bash
+pip install -r requirements.txt
+pip install -r backend/requirements.txt
+```
+
+Install frontend dependencies with pnpm:
+
+```bash
+cd frontend
+pnpm install
+```
+
+### B) Run backend
+
+From project root:
+
+```bash
+python backend/app.py
+```
+
+Backend runs on `http://127.0.0.1:5000`.
+
+### C) Run frontend
+
+In a second terminal:
+
+```bash
+cd frontend
+cp .env.example .env.local
+pnpm dev
+```
+
+Frontend runs on `http://127.0.0.1:3000`.
+
+### D) Use dashboard
+
+1. Open `http://127.0.0.1:3000`
+2. Pick model + level + action mode
+3. Click **Start Simulation**
+4. Watch real-time gameplay stream and telemetry in one dashboard

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from utils.gym_noise_control import silence_gym_noise
+
+silence_gym_noise()
 
 from config import TrainConfig, apply_overrides, parse_args, save_config_snapshot
 from trainer import EvolutionTrainer

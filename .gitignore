@@ -1,0 +1,9 @@
+.venv
+__pycache__
+rom
+outputs/checkpoints
+backend/__pycache__
+frontend/node_modules
+frontend/.next
+frontend/out
+frontend/.pnpm-store

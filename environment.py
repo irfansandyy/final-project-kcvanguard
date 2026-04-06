@@ -7,8 +7,11 @@ import numpy as np
 from PIL import Image
 
 from config import EnvConfig, RewardConfig
+from utils.gym_noise_control import silence_gym_noise
 from utils.actions import maybe_wrap_action_space
 from utils.reward import RewardShaper, RewardBreakdown
+
+silence_gym_noise()
 
 
 class MarioEnv:
