@@ -6,7 +6,7 @@ from utils.gym_noise_control import silence_gym_noise
 silence_gym_noise()
 
 from config import TrainConfig, apply_overrides, parse_args, save_config_snapshot
-from trainer import EvolutionTrainer
+from trainer import PPOTrainer
 
 
 def main() -> None:
@@ -16,7 +16,7 @@ def main() -> None:
 
     save_config_snapshot(config, str(Path(config.logging.output_dir) / "run_config.json"))
 
-    trainer = EvolutionTrainer(config)
+    trainer = PPOTrainer(config)
     trainer.train()
 
 

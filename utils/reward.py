@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,12 +32,10 @@ class RewardBreakdown:
 class RewardShaper:
     def __init__(self, config: Any) -> None:
         self.config = config
-        self.recent_positions: deque[float] = deque(maxlen=config.stillness_window)
-        self._segment_start_x: float | None = None
-        self._segment_best_x: float | None = None
-        self._global_offset: float = 0.0
-        self._best_global_progress: float | None = None
-        self._idle_steps: int = 0
+        self.best_x: float | None = None
+        self.prev_x: float | None = None
+        self.prev_score: float | None = None
+        self.idle_steps: int = 0
 
     @staticmethod
     def extract_metrics(info: dict[str, Any]) -> dict[str, float]:
@@ -56,19 +53,10 @@ class RewardShaper:
         }
 
     def reset(self) -> None:
-        self.recent_positions.clear()
-        self._segment_start_x = None
-        self._segment_best_x = None
-        self._global_offset = 0.0
-        self._best_global_progress = None
-        self._idle_steps = 0
-
-    def _current_global_progress(self, curr_x: float) -> float:
-        if self._segment_start_x is None:
-            self._segment_start_x = curr_x
-            self._segment_best_x = curr_x
-        assert self._segment_start_x is not None
-        return self._global_offset + (curr_x - self._segment_start_x)
+        self.best_x = None
+        self.prev_x = None
+        self.prev_score = None
+        self.idle_steps = 0
 
     def compute(
         self,
@@ -76,130 +64,77 @@ class RewardShaper:
         curr_info: dict[str, Any],
         done: bool,
     ) -> RewardBreakdown:
-        # Some gym/gym-super-mario-bros versions return an empty info dict on reset.
-        # If we treat missing previous metrics as zeros, the first step can get a
-        # large fake progress reward (e.g., 0 -> 40) even if the agent never moved.
         if not prev_info:
             prev = self.extract_metrics(curr_info)
         else:
             prev = self.extract_metrics(prev_info)
         curr = self.extract_metrics(curr_info)
 
-        flag_get = bool(curr_info.get("flag_get", False))
+        x = float(curr["x_pos"])
+        prev_x = float(prev["x_pos"])
+        score = float(curr["score"])
+        prev_score = float(prev["score"])
 
-        dx = curr["x_pos"] - prev["x_pos"]
-        # In some levels (notably 8-4), transitions can reset x_pos.
-        transition_reset = dx < float(getattr(self.config, "transition_reset_dx_threshold", -50.0))
-        if transition_reset:
-            dx = 0.0
-        score_delta = curr["score"] - prev["score"]
+        if self.best_x is None:
+            self.best_x = x
+        if self.prev_x is None:
+            self.prev_x = x
+        if self.prev_score is None:
+            self.prev_score = score
 
-        # Track segment-wise progress and build a "global progress" estimate that
-        # remains monotonic across room transitions.
-        curr_x = float(curr["x_pos"])
-        if self._segment_start_x is None:
-            self._segment_start_x = curr_x
-            self._segment_best_x = curr_x
+        dx = x - prev_x
+        dscore = max(0.0, score - prev_score)
 
-        assert self._segment_start_x is not None
-        assert self._segment_best_x is not None
+        # Reward only newly achieved best x to avoid left-right farming.
+        delta_best = max(0.0, x - self.best_x)
+        if x > self.best_x:
+            self.best_x = x
 
-        # Update best within the current segment.
-        self._segment_best_x = max(self._segment_best_x, curr_x)
-
-        if transition_reset:
-            segment_advance = float(self._segment_best_x - self._segment_start_x)
-            min_adv = float(getattr(self.config, "transition_min_segment_advance", 0.0))
-            if segment_advance >= min_adv:
-                self._global_offset += segment_advance
-            # Start a new segment after the transition.
-            self._segment_start_x = curr_x
-            self._segment_best_x = curr_x
-
-        curr_global_progress = self._current_global_progress(curr_x)
-
-        # Reward only *new* best global progress to prevent left-right farming.
-        if self._best_global_progress is None:
-            self._best_global_progress = curr_global_progress
-        delta_best = max(0.0, curr_global_progress - self._best_global_progress)
-        if curr_global_progress > self._best_global_progress:
-            self._best_global_progress = curr_global_progress
-
-        # Progress reward is clipped for mutation stability:
-        # small behavior changes should create small reward changes.
-        progress_clip = float(getattr(self.config, "progress_clip", 15.0))
-        progress_term = float(np.clip(delta_best, 0.0, progress_clip)) * float(self.config.progress_weight)
-
-        # Keep score shaping tiny and positive-only so it cannot dominate progression.
-        score_term = float(max(0.0, score_delta)) * float(self.config.score_weight)
-
-        # Per-step time pressure (usually negative) discourages stalling.
+        progress = min(delta_best, float(getattr(self.config, "progress_clip", 8.0))) * float(
+            self.config.progress_weight
+        )
+        score_term = min(dscore, 200.0) * float(self.config.score_weight)
         survival_term = float(self.config.survival_weight)
 
-        # Stillness should be based on global progress, not room-local x_pos.
-        self.recent_positions.append(curr_global_progress)
-        stillness_term = 0.0
-        eps_progress = float(getattr(self.config, "idle_progress_epsilon", 0.1))
-        if delta_best <= eps_progress:
-            self._idle_steps += 1
-        else:
-            self._idle_steps = 0
-
-        idle_threshold = int(getattr(self.config, "stillness_window", 20))
-        if self._idle_steps >= idle_threshold:
-            # Ramp idling penalty smoothly as stalling continues.
-            ramp = min(3.0, 1.0 + (self._idle_steps - idle_threshold) / max(1, idle_threshold))
-            stillness_term = float(self.config.stillness_penalty) * ramp
-
         left_term = 0.0
-        if dx < 0:
-            backward_clip = float(getattr(self.config, "backward_dx_clip", 8.0))
-            left_term = float(self.config.left_movement_penalty) * float(min(abs(dx), backward_clip))
+        if dx < 0.0:
+            left_term = float(self.config.left_movement_penalty) * min(
+                abs(dx), float(getattr(self.config, "backward_dx_clip", 6.0))
+            )
 
-        # Disable jump shaping by default to avoid jump farming / oscillatory hacks.
-        jump_term = 0.0
+        if delta_best <= float(getattr(self.config, "idle_progress_epsilon", 0.1)):
+            self.idle_steps += 1
+        else:
+            self.idle_steps = 0
 
-        # Transition resets are already handled through global-progress stitching.
-        # Keep this term at 0 by default to avoid overfitting to specific level quirks.
-        transition_term = 0.0
-        if transition_reset:
-            transition_term = float(getattr(self.config, "transition_penalty", 0.0))
+        stillness_term = 0.0
+        if self.idle_steps >= int(self.config.stillness_window):
+            stillness_term = float(self.config.stillness_penalty)
 
-        death_term = 0.0
         finish_term = 0.0
+        death_term = 0.0
         if done:
-            # `gym-super-mario-bros` info is not always consistent across wrappers.
-            # Penalize any termination that isn't a successful level completion.
-            if flag_get:
-                finish_term = getattr(self.config, "finish_bonus", 0.0)
+            if bool(curr_info.get("flag_get", False)):
+                finish_term = float(getattr(self.config, "finish_bonus", 200.0))
             else:
-                death_term = self.config.death_penalty
+                death_term = float(self.config.death_penalty)
+                if curr_info.get("time", curr_info.get("timer", 1)) == 0:
+                    death_term += float(getattr(self.config, "timeout_penalty", 0.0))
 
-            # Optional extra penalty for losing a life, when the signal is available.
-            if curr["lives"] < prev["lives"]:
-                death_term += getattr(self.config, "life_loss_penalty", 0.0)
-
-        total = (
-            progress_term
-            + score_term
-            + survival_term
-            + stillness_term
-            + death_term
-            + left_term
-            + jump_term
-            + transition_term
-            + finish_term
-        )
+        total = progress + score_term + survival_term + stillness_term + death_term + left_term + finish_term
         total = float(np.clip(total, -self.config.max_abs_reward, self.config.max_abs_reward))
+
+        self.prev_x = x
+        self.prev_score = score
 
         return RewardBreakdown(
             total=total,
-            progress=progress_term,
+            progress=progress,
             score=score_term,
             survival=survival_term,
             stillness=stillness_term,
             death=death_term,
             left_penalty=left_term,
-            jump_bonus=jump_term,
+            jump_bonus=0.0,
             finish=finish_term,
         )

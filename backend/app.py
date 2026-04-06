@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from flask import Flask, jsonify, request
 from flask_cors import CORS
@@ -23,7 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from config import EnvConfig, RewardConfig  # noqa: E402
 from environment import MarioEnv  # noqa: E402
-from model import MarioCNNPolicy  # noqa: E402
+from model import MarioActorCritic, MarioCNNPolicy  # noqa: E402
 from utils.actions import action_mode_names  # noqa: E402
 from utils.reward import RewardShaper  # noqa: E402
 
@@ -142,9 +143,23 @@ class SimulationManager:
         reward_cfg = RewardConfig()
         return MarioEnv(env_cfg, reward_cfg)
 
-    def _load_model(self, model_path: Path, input_channels: int, n_actions: int) -> MarioCNNPolicy:
-        model = MarioCNNPolicy(input_channels=input_channels, n_actions=n_actions)
+    def _load_model(self, model_path: Path, input_channels: int, n_actions: int) -> Any:
         checkpoint = torch.load(model_path, map_location="cpu")
+
+        if isinstance(checkpoint, dict) and "policy_state_dict" in checkpoint:
+            kwargs = checkpoint.get("policy_kwargs", {})
+            model = MarioActorCritic(
+                n_actions=n_actions,
+                input_channels=int(kwargs.get("input_channels", input_channels)),
+                aux_dim=int(kwargs.get("aux_dim", 0)),
+                use_lstm=bool(kwargs.get("use_lstm", True)),
+                lstm_hidden=int(kwargs.get("lstm_hidden", 256)),
+            )
+            model.load_state_dict(checkpoint["policy_state_dict"])
+            model.eval()
+            return model
+
+        model = MarioCNNPolicy(input_channels=input_channels, n_actions=n_actions)
 
         if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
             state_dict = checkpoint["model_state_dict"]
@@ -156,6 +171,22 @@ class SimulationManager:
         model.load_state_dict(state_dict)
         model.eval()
         return model
+
+    @staticmethod
+    def _aux_from_info(info: dict[str, Any], expected_dim: int) -> torch.Tensor | None:
+        if expected_dim <= 0:
+            return None
+        metrics = RewardShaper.extract_metrics(info or {})
+        aux = [
+            float(max(-1.0, min(2.0, metrics.get("x_pos", 0.0) / 4000.0))),
+            float(max(-1.0, min(5.0, metrics.get("score", 0.0) / 6000.0))),
+            float(max(0.0, min(1.0, metrics.get("timer", 0.0) / 400.0))),
+            float(max(0.0, min(1.0, metrics.get("lives", 2.0) / 3.0))),
+        ]
+        aux = aux[:expected_dim]
+        if len(aux) < expected_dim:
+            aux.extend([0.0] * (expected_dim - len(aux)))
+        return torch.as_tensor(aux, dtype=torch.float32).unsqueeze(0)
 
     def _emit_error(self, run_id: str, message: str) -> None:
         self.socketio.emit(
@@ -180,14 +211,29 @@ class SimulationManager:
             state, _ = env.reset(seed=config.seed)
             last_frame_at = 0.0
             frame_interval = 1.0 / max(1, config.stream_fps)
+            model_state = model.initial_state(batch_size=1, device=torch.device("cpu")) if isinstance(model, MarioActorCritic) else None
+            prev_done = np.array([False], dtype=np.bool_)
+            last_info: dict[str, Any] = {}
 
             while not self._stop_event.is_set() and self.state.steps < int(config.max_steps):
                 with torch.no_grad():
                     state_tensor = torch.as_tensor(state, dtype=torch.float32).unsqueeze(0)
-                    logits = model(state_tensor)
+                    if isinstance(model, MarioActorCritic):
+                        mask = torch.as_tensor(1.0 - prev_done.astype(np.float32), dtype=torch.float32)
+                        aux = self._aux_from_info(last_info, expected_dim=int(model.aux_dim))
+                        logits, _, _, model_state = model.forward_step(
+                            obs=state_tensor,
+                            aux=aux,
+                            state=model_state,
+                            mask=mask,
+                        )
+                    else:
+                        logits = model(state_tensor)
                     action_idx = int(torch.argmax(logits, dim=1).item())
 
                 state, reward, done, info, breakdown = env.step(action_idx, render=False)
+                last_info = info
+                prev_done = np.array([done], dtype=np.bool_)
                 frame = env.get_last_raw_frame()
 
                 self.state.steps += 1

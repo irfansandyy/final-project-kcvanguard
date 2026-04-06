@@ -1,39 +1,49 @@
-# Super Mario Bros Evolutionary RL (Gym Super Mario Bros)
+# Super Mario Bros Recurrent PPO + RND (Gym Super Mario Bros)
 
-This project trains a population of agents to play NES Super Mario Bros with a CNN policy and population-based evolutionary training.
+This project trains a Mario agent from pixel observations using a recurrent PPO learner with intrinsic exploration and lightweight population-based hyperparameter perturbation.
 
-## Features
+## What Changed
 
-- Gym Super Mario Bros environment support (nes-py emulator)
-- Raw pixel state pipeline: grayscale, resize to `84x84`, normalize, stack 4 frames
-- Full NES action space by default (`256` discrete actions)
-- Optional constrained action sets: `right_only`, `simple`, `complex`
-- Population-based training (default `100` agents per generation)
-- Evolutionary selection with elitism, crossover, mutation
-- Modular custom reward shaping
-- Optional rendering and best-agent playback each generation
-- Policy input uses downsampled stacked frames, while saved videos use original raw emulator frames
-- Default environment is a harder stage (`SuperMarioBros-8-4-v0`)
-- Generation metrics saved to CSV/JSON + training plots
-- Best model checkpoint per generation
+The training stack now uses:
+
+- Recurrent PPO (primary learner)
+- IMPALA-style CNN encoder
+- Optional auxiliary non-visual state features
+- RND intrinsic reward for exploration
+- Periodic PBT-style hyperparameter perturbation
+- Subprocess vectorized environment rollouts
+
+The old evolutionary-only training flow has been replaced.
+
+## Core Features
+
+- Gym Super Mario Bros support through nes-py
+- Visual input pipeline: grayscale, resize to 84x84, normalize, stack 4 frames
+- Discrete action modes: full, right_only, simple, complex
+- LSTM policy option for long-horizon memory
+- Optional aux inputs from environment info (x_pos, score, timer, lives)
+- Intrinsic reward from RND predictor error
+- PPO with GAE, clipping, entropy regularization, target-KL early stop
+- Automatic checkpointing and metrics logging
+- Backend dashboard support for both old and new checkpoint formats
 
 ## Project Structure
 
-- `main.py`: training entrypoint
-- `config.py`: config dataclasses + CLI overrides
-- `environment.py`: Gym Super Mario wrapper, preprocessing, frame stacking
-- `model.py`: CNN policy network
-- `agent.py`: population agent + genetics operations
-- `trainer.py`: evolutionary training loop
-- `utils/actions.py`: action-mode wrappers (`full`, `right_only`, `simple`, `complex`)
-- `utils/reward.py`: configurable reward shaping
-- `utils/logging_utils.py`: CSV/JSON metrics
-- `utils/plotting.py`: matplotlib progress plots
-- `mario-reinforcement.py`: compatibility launcher
+- main.py: Training entrypoint
+- config.py: Dataclass configs and CLI overrides
+- trainer.py: PPO trainer, rollout workers, update loop, evaluation
+- model.py: IMPALA encoder, recurrent actor-critic, RND, compatibility policy
+- environment.py: Mario wrapper, frame stack, preprocessing, shaped reward integration
+- utils/reward.py: Reward shaping with anti-farming progress logic
+- utils/actions.py: Action-space wrappers
+- utils/logging_utils.py: CSV and JSON metrics logger
+- utils/plotting.py: Training plots
+- backend/app.py: Flask + Socket.IO simulation server for checkpoint inference
+- frontend/: Next.js dashboard client
 
 ## Setup
 
-### A) Install dependencies
+### 1) Python environment
 
 ```bash
 uv venv .venv
@@ -41,216 +51,166 @@ source .venv/bin/activate
 uv pip install -r requirements.txt
 ```
 
-If your platform has a resolver issue, try `uv venv .venv --python 3.10` and reinstall.
+If `uv` is unavailable, use your normal virtualenv + pip flow.
 
-### 2) Verify available environments
-
-You can inspect registered Mario environments:
+### 2) Optional backend dependencies
 
 ```bash
-uv run python -c "import gym, gym_super_mario_bros; print([k for k in gym.envs.registry.keys() if 'SuperMarioBros' in k][:20])"
+pip install -r backend/requirements.txt
 ```
 
-Common examples:
+### 3) Verify Mario environments
 
-- `SuperMarioBros-8-4-v0`
-- `SuperMarioBros-v3`
-- `SuperMarioBros-1-1-v0`
-- `SuperMarioBrosRandomStages-v0`
+```bash
+uv run python -c "import gym, gym_super_mario_bros; print([k for k in gym.envs.registry.keys() if 'SuperMarioBros' in str(k)][:25])"
+```
 
-## Run Training
+## Training
 
-Minimal run:
+### Quick start
 
 ```bash
 uv run python main.py
 ```
 
-Aggressive multi-level run (recommended):
+### Recommended multi-level run
 
 ```bash
 uv run python main.py \
-  --generations 100 \
-  --population-size 200 \
-  --mutation-rate 0.12 \
-  --mutation-std 0.05 \
-  --crossover-rate 0.8 \
-  --frame-skip 4 \
-  --env-ids SuperMarioBros-1-1-v0,SuperMarioBros-2-1-v0,SuperMarioBros-4-1-v0,SuperMarioBros-8-4-v0 \
-  --envs-per-eval 2 \
+  --env-ids SuperMarioBros-1-1-v0,SuperMarioBros-1-2-v0,SuperMarioBros-2-1-v0,SuperMarioBros-4-1-v0,SuperMarioBros-8-4-v0 \
   --action-mode simple \
-  --save-videos \
-  --video-top-k 10
+  --num-envs 16 \
+  --rollout-steps 128 \
+  --total-updates 2000 \
+  --epochs 3 \
+  --minibatches 4
 ```
 
-Parallel rollout run (process-based simulation workers):
+### Smoke test run
 
 ```bash
-uv run python main.py \
-  --generations 100 \
-  --population-size 200 \
-  --env-ids SuperMarioBros-1-1-v0,SuperMarioBros-2-1-v0,SuperMarioBros-4-1-v0,SuperMarioBros-8-4-v0 \
-  --envs-per-eval 2 \
-  --action-mode simple \
-  --num-workers 8 \
-  --mp-start-method spawn
+uv run python main.py --num-envs 4 --rollout-steps 64 --total-updates 20
 ```
 
-Notes on parallel training:
+## Key CLI Flags
 
-- Uses multiprocessing (not Python threads) for rollout simulation.
-- Each worker process creates independent Mario env instances.
-- Workers return per-agent evaluation results safely through process pipes/futures.
-- Evolutionary selection/mutation/crossover logic remains unchanged.
+Environment and rollout:
 
-Train across multiple levels to reduce overfitting (cycles one env per generation):
+- `--env-id`
+- `--env-ids`
+- `--action-mode`
+- `--seed`
+- `--max-episode-steps`
+- `--frame-skip`
+- `--num-envs`
+- `--rollout-steps`
+- `--total-updates`
 
-```bash
-uv run python main.py \
-  --generations 100 \
-  --population-size 200 \
-  --env-ids SuperMarioBros-1-1-v0,SuperMarioBros-2-1-v0,SuperMarioBros-8-4-v0 \
-  --action-mode simple \
-  --frame-skip 4
-```
+PPO optimization:
 
-Render best agent each generation:
+- `--epochs`
+- `--minibatches`
+- `--lr`
+- `--clip-range`
+- `--entropy-coef`
+- `--vf-coef`
+- `--gamma-ext`
+- `--gamma-int`
+- `--gae-lambda`
 
-```bash
-uv run python main.py --render
-```
+RND exploration:
 
-Render all agents (slow):
+- `--rnd-lr`
+- `--rnd-coef-start`
+- `--rnd-coef-end`
+- `--rnd-anneal-updates`
 
-```bash
-uv run python main.py --render --render-all
-```
+Feature toggles:
 
-Save one generation GIF containing top-K agents (default 10):
+- `--disable-lstm`
+- `--disable-aux`
+- `--disable-pbt`
+- `--render`
 
-```bash
-uv run python main.py --save-videos --video-top-k 10
-```
-
-Use constrained action set (faster but less expressive):
-
-```bash
-uv run python main.py --action-mode simple
-```
-
-## Output Artifacts
+## Outputs
 
 Generated under `outputs/`:
 
 - `outputs/run_config.json`
-- `outputs/checkpoints/gen_XXXX_best.pt`
 - `outputs/checkpoints/best_overall.pt`
+- `outputs/checkpoints/update_XXXXX.pt`
 - `outputs/logs/training_metrics.csv`
 - `outputs/logs/training_metrics.json`
 - `outputs/plots/reward_vs_generation.png`
 - `outputs/plots/distance_vs_generation.png`
 - `outputs/plots/survival_vs_generation.png`
-- `outputs/videos/gen_XXXX_best.gif`
 
-Each saved GIF contains top-K ranked agents shown simultaneously in a single grid (parallel playback).
+Note: training-time GIF export from the old evolutionary pipeline is no longer part of the new trainer.
 
-Open saved playback on Linux:
+## Checkpoint Format
 
-```bash
-xdg-open outputs/videos/gen_0001_best.gif
-```
+New checkpoints include:
 
-## Reward Shaping
+- `policy_state_dict`
+- `policy_kwargs`
+- `rnd_predictor_state_dict`
+- optimizer states
 
-Reward combines:
+For compatibility, when LSTM and aux are both disabled, a legacy-style `model_state_dict` is also exported.
 
-- progress to the right
-- score delta
-- time penalty per step
-- stillness penalty
-- death penalty
-- optional left movement penalty
-- optional jump bonus proxy
+## Reward Design
 
-All reward weights are configurable in `config.py`.
+Reward shaping in `utils/reward.py` emphasizes stable progress:
 
-## Performance Notes
+- Reward only newly achieved best x-position progress
+- Small positive score delta term
+- Per-step time pressure
+- Backward movement penalty
+- Stillness penalty after an idle window
+- Terminal death penalty and finish bonus
 
-- For speed, train without rendering.
-- Rendering all agents is very expensive.
-- Default uses CUDA when available (`torch.cuda.is_available()`).
-- Weak-agent early stopping is enabled by default to reduce wasted rollout time.
+This reduces common reward-hacking patterns like oscillating left-right to farm shaping terms.
 
-## Troubleshooting
+## Backend Dashboard
 
-- Gym warning about being unmaintained
-  - Expected from upstream `gym` dependency used by `gym-super-mario-bros`; this warning does not block training.
-- `ImportError: gym-super-mario-bros is required`
-  - Install dependencies and ensure your Python env is active.
-- `Environment not found`
-  - Check `--env-id` and use a valid ID like `SuperMarioBros-8-4-v0`.
-- Very slow training
-  - Disable rendering, reduce generations for smoke tests, reduce population for debugging.
-- `Too many open files` during parallel rollout
-  - Reduce `--num-workers` (for example `4` or `8`), and prefer `--mp-start-method spawn`.
-  - If needed, raise your shell file descriptor limit (`ulimit -n 4096`) before training.
+Backend and frontend are still supported:
 
-## Web Dashboard (Next.js + Flask)
-
-This repository now includes a full dashboard stack for running `.pt` inference in real time:
-
-- Frontend: `frontend/` (Next.js, pnpm)
-- Backend: `backend/` (Flask + Socket.IO)
-
-The dashboard supports:
-
-- loading model checkpoints (`.pt`, `.pth`)
-- selecting a `gym_super_mario_bros` level
-- selecting action mode (`full`, `right_only`, `simple`, `complex`)
-- running inference simulation and streaming live frames
-- displaying live telemetry (reward, cumulative reward, x position, score, timer, etc.)
-
-### 1) Install dependencies
-
-Use your active Python environment for backend dependencies:
-
-```bash
-pip install -r requirements.txt
-pip install -r backend/requirements.txt
-```
-
-Install frontend dependencies with pnpm:
-
-```bash
-cd frontend
-pnpm install
-```
-
-### B) Run backend
-
-From project root:
+### Run backend
 
 ```bash
 python backend/app.py
 ```
 
-Backend runs on `http://127.0.0.1:5000`.
-
-### C) Run frontend
-
-In a second terminal:
+### Run frontend
 
 ```bash
 cd frontend
-cp .env.example .env.local
+pnpm install
 pnpm dev
 ```
 
-Frontend runs on `http://127.0.0.1:3000`.
+Open:
 
-### D) Use dashboard
+- Frontend: `http://127.0.0.1:3000`
+- Backend: `http://127.0.0.1:5000`
 
-1. Open `http://127.0.0.1:3000`
-2. Pick model + level + action mode
-3. Click **Start Simulation**
-4. Watch real-time gameplay stream and telemetry in one dashboard
+The backend can load both old (`model_state_dict`) and new (`policy_state_dict`) checkpoints.
+
+## Troubleshooting
+
+- `ImportError: gym-super-mario-bros is required`
+  - Install dependencies in the active Python environment.
+
+- `Environment not found`
+  - Use a valid Mario env ID such as `SuperMarioBros-1-1-v0`.
+
+- Backend import errors for Flask packages
+  - Install backend dependencies with `pip install -r backend/requirements.txt`.
+
+- Slow training
+  - Reduce `--num-envs`, `--rollout-steps`, and `--total-updates` for quick iteration.
+
+## Notes
+
+- `EvolutionTrainer` is kept as a compatibility alias to `PPOTrainer` in `trainer.py`.
+- Existing old checkpoints can still be used for dashboard simulation.

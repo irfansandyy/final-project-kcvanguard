@@ -1,14 +1,14 @@
 [
   {
-    "generation": 1,
-    "envs": "SuperMarioBros-1-1-v0,SuperMarioBros-2-1-v0",
-    "max_reward": 800.9974975585938,
-    "avg_reward": -9.470019340515137,
-    "max_distance": 462.0,
-    "avg_distance": 147.47999572753906,
-    "max_survival": 1125.0,
-    "avg_survival": 220.94749450683594,
-    "max_fitness": 824.677490234375,
-    "avg_fitness": 0.11345703154802322
+    "generation": 20,
+    "envs": "SuperMarioBros-1-1-v0,SuperMarioBros-1-2-v0,SuperMarioBros-2-1-v0,SuperMarioBros-4-1-v0,SuperMarioBros-8-4-v0",
+    "max_reward": 249.8100000000001,
+    "avg_reward": 176.21800000000047,
+    "max_distance": 322.0,
+    "avg_distance": 262.2,
+    "max_survival": 213.0,
+    "avg_survival": 66.2,
+    "max_fitness": 263.96218,
+    "avg_fitness": 263.96218
   }
 ]

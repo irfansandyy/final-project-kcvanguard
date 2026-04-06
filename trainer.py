@@ -1,211 +1,384 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
-from dataclasses import replace
 from pathlib import Path
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 import copy
 import multiprocessing as mp
 import random
-from typing import Optional
+from collections import deque
+from typing import Any, Optional
 
 import numpy as np
 import torch
+import torch.nn.functional as F
+from torch.distributions import Categorical
 from tqdm import tqdm
 
-from agent import PopulationAgent, sample_parents
 from config import TrainConfig
 from environment import MarioEnv
-from model import MarioCNNPolicy
+from model import MarioActorCritic, MarioCNNPolicy, RNDModel, RecurrentState
 from utils.gym_noise_control import silence_gym_noise
 from utils.logging_utils import MetricsLogger
 from utils.plotting import save_training_plots
 from utils.reward import RewardShaper
-from utils.video import combine_parallel_episode_grid, save_gif
 
 silence_gym_noise()
 
 
-@dataclass
-class EvalResult:
-    reward: float
-    distance: float
-    survival: int
-    reward_breakdown_avg: dict[str, float]
+class RunningMeanStd:
+    def __init__(self, epsilon: float = 1e-4, shape: tuple[int, ...] = ()) -> None:
+        self.mean = np.zeros(shape, dtype=np.float64)
+        self.var = np.ones(shape, dtype=np.float64)
+        self.count = float(epsilon)
+
+    def update(self, x: np.ndarray) -> None:
+        x = np.asarray(x, dtype=np.float64)
+        if x.size == 0:
+            return
+        batch_mean = np.mean(x, axis=0)
+        batch_var = np.var(x, axis=0)
+        batch_count = x.shape[0]
+        self._update_from_moments(batch_mean, batch_var, batch_count)
+
+    def _update_from_moments(self, batch_mean: np.ndarray, batch_var: np.ndarray, batch_count: int) -> None:
+        delta = batch_mean - self.mean
+        total_count = self.count + batch_count
+
+        new_mean = self.mean + delta * batch_count / total_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        m2 = m_a + m_b + np.square(delta) * self.count * batch_count / total_count
+        new_var = m2 / total_count
+
+        self.mean = new_mean
+        self.var = new_var
+        self.count = float(total_count)
+
+    def normalize(self, x: np.ndarray, clip: float = 10.0) -> np.ndarray:
+        x_norm = (x - self.mean) / np.sqrt(self.var + 1e-8)
+        return np.clip(x_norm, -clip, clip)
 
 
-@dataclass
-class EvalTask:
-    agent_idx: int
-    model_state_dict: dict[str, np.ndarray]
-    env_ids: list[str]
-    seeds: list[int]
-    env_config: object
-    reward_config: object
-    early_stop_weak_agents: bool
-    weak_agent_min_steps: int
-    weak_agent_min_distance: float
-    stack_frames: int
-    n_actions: int
-
-
-def _pool_worker_init() -> None:
-    # Avoid CPU oversubscription when many workers run Torch inference.
-    torch.set_num_threads(1)
-
-
-def _state_dict_to_numpy(state_dict: dict[str, torch.Tensor]) -> dict[str, np.ndarray]:
-    # Use NumPy payloads for IPC to avoid torch shared-memory FD passing overhead.
-    return {k: np.ascontiguousarray(v.detach().cpu().numpy()) for k, v in state_dict.items()}
-
-
-def _state_dict_from_numpy(state_dict: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
-    return {k: torch.from_numpy(v) for k, v in state_dict.items()}
-
-
-def _evaluate_single_rollout(
-    model: MarioCNNPolicy,
-    env_cfg: object,
-    reward_cfg: object,
-    early_stop_weak_agents: bool,
-    weak_agent_min_steps: int,
-    weak_agent_min_distance: float,
-    episode_seed: int,
-) -> EvalResult:
+def _worker_process(
+    conn: Any,
+    env_cfg: Any,
+    reward_cfg: Any,
+) -> None:
     env = MarioEnv(env_cfg, reward_cfg)
-    state, _ = env.reset(seed=episode_seed)
-    done = False
-
-    total_reward = 0.0
-    prev_x: Optional[float] = None
-    segment_start_x: Optional[float] = None
-    segment_best_x: Optional[float] = None
-    global_offset: float = 0.0
-    best_global_progress: float = 0.0
-    steps = 0
-
-    reward_totals = {
-        "progress": 0.0,
-        "score": 0.0,
-        "survival": 0.0,
-        "stillness": 0.0,
-        "death": 0.0,
-        "left_penalty": 0.0,
-        "jump_bonus": 0.0,
-    }
-
-    while not done:
-        with torch.no_grad():
-            state_tensor = torch.as_tensor(state, dtype=torch.float32).unsqueeze(0)
-            logits = model(state_tensor)
-            action_idx = int(torch.argmax(logits, dim=1).item())
-
-        state, reward, done, info, breakdown = env.step(action_idx, render=False)
-
-        steps += 1
-        total_reward += reward
-
-        metrics = RewardShaper.extract_metrics(info)
-        curr_x = float(metrics.get("x_pos", 0.0))
-        if prev_x is None:
-            prev_x = curr_x
-            segment_start_x = curr_x
-            segment_best_x = curr_x
-
-        if segment_start_x is None:
-            segment_start_x = curr_x
-        if segment_best_x is None:
-            segment_best_x = curr_x
-
-        dx_raw = curr_x - prev_x
-        transition_reset = dx_raw < float(reward_cfg.transition_reset_dx_threshold)
-
-        segment_best_x = max(segment_best_x, curr_x)
-        if transition_reset:
-            segment_advance = float(segment_best_x - segment_start_x)
-            if segment_advance >= float(reward_cfg.transition_min_segment_advance):
-                global_offset += segment_advance
-            segment_start_x = curr_x
-            segment_best_x = curr_x
-
-        curr_global_progress = global_offset + (curr_x - segment_start_x)
-        best_global_progress = max(best_global_progress, curr_global_progress)
-        prev_x = curr_x
-
-        reward_totals["progress"] += breakdown.progress
-        reward_totals["score"] += breakdown.score
-        reward_totals["survival"] += breakdown.survival
-        reward_totals["stillness"] += breakdown.stillness
-        reward_totals["death"] += breakdown.death
-        reward_totals["left_penalty"] += breakdown.left_penalty
-        reward_totals["jump_bonus"] += breakdown.jump_bonus
-
-        if (
-            early_stop_weak_agents
-            and steps >= weak_agent_min_steps
-            and float(best_global_progress) < weak_agent_min_distance
-        ):
-            break
-
-    env.close()
-
-    avg_breakdown = {k: v / max(1, steps) for k, v in reward_totals.items()}
-    return EvalResult(
-        reward=float(total_reward),
-        distance=float(best_global_progress),
-        survival=steps,
-        reward_breakdown_avg=avg_breakdown,
-    )
+    try:
+        while True:
+            cmd, data = conn.recv()
+            if cmd == "reset":
+                seed = data
+                obs, info = env.reset(seed=seed)
+                conn.send((obs, info))
+            elif cmd == "step":
+                action = int(data)
+                obs, reward, done, info, _ = env.step(action, render=False)
+                if done:
+                    obs, _ = env.reset(seed=None)
+                conn.send((obs, float(reward), bool(done), info))
+            elif cmd == "close":
+                env.close()
+                conn.close()
+                break
+            else:
+                raise RuntimeError(f"Unknown worker command: {cmd}")
+    finally:
+        try:
+            env.close()
+        except Exception:
+            pass
 
 
-def _evaluate_agent_task(task: EvalTask) -> tuple[int, EvalResult]:
-    model = MarioCNNPolicy(input_channels=task.stack_frames, n_actions=task.n_actions)
-    model.load_state_dict(_state_dict_from_numpy(task.model_state_dict))
-    model.eval()
+class SubprocMarioVecEnv:
+    def __init__(
+        self,
+        env_cfg_template: Any,
+        reward_cfg: Any,
+        env_ids: list[str],
+        start_method: str = "spawn",
+    ) -> None:
+        self.n_envs = len(env_ids)
+        self._closed = False
 
-    env_results: list[EvalResult] = []
-    for env_j, env_id in enumerate(task.env_ids):
-        env_cfg = replace(task.env_config, env_id=env_id)
-        eval_result = _evaluate_single_rollout(
-            model=model,
-            env_cfg=env_cfg,
-            reward_cfg=task.reward_config,
-            early_stop_weak_agents=task.early_stop_weak_agents,
-            weak_agent_min_steps=task.weak_agent_min_steps,
-            weak_agent_min_distance=task.weak_agent_min_distance,
-            episode_seed=int(task.seeds[env_j]),
+        ctx = mp.get_context(start_method)
+        self.parent_conns: list[Any] = []
+        self.processes: list[mp.Process] = []
+
+        for env_id in env_ids:
+            env_cfg = copy.deepcopy(env_cfg_template)
+            env_cfg.env_id = env_id
+            env_cfg.render = False
+
+            parent_conn, child_conn = ctx.Pipe()
+            process = ctx.Process(
+                target=_worker_process,
+                args=(child_conn, env_cfg, copy.deepcopy(reward_cfg)),
+                daemon=True,
+            )
+            process.start()
+            child_conn.close()
+            self.parent_conns.append(parent_conn)
+            self.processes.append(process)
+
+        self._probe_env = MarioEnv(copy.deepcopy(env_cfg_template), copy.deepcopy(reward_cfg))
+        self.n_actions = int(self._probe_env.n_actions)
+        self._probe_env.close()
+
+    def reset(self, seeds: Optional[list[int]] = None) -> tuple[np.ndarray, list[dict[str, Any]]]:
+        if seeds is None:
+            seeds = [None for _ in range(self.n_envs)]
+        for conn, seed in zip(self.parent_conns, seeds):
+            conn.send(("reset", seed))
+        results = [conn.recv() for conn in self.parent_conns]
+        obs = np.stack([r[0] for r in results], axis=0)
+        infos = [r[1] for r in results]
+        return obs, infos
+
+    def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
+        for conn, action in zip(self.parent_conns, actions):
+            conn.send(("step", int(action)))
+        results = [conn.recv() for conn in self.parent_conns]
+        obs = np.stack([r[0] for r in results], axis=0)
+        rewards = np.array([r[1] for r in results], dtype=np.float32)
+        dones = np.array([r[2] for r in results], dtype=np.bool_)
+        infos = [r[3] for r in results]
+        return obs, rewards, dones, infos
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        for conn in self.parent_conns:
+            try:
+                conn.send(("close", None))
+            except Exception:
+                pass
+        for process in self.processes:
+            process.join(timeout=2.0)
+            if process.is_alive():
+                process.terminate()
+        self._closed = True
+
+
+@dataclass
+class RolloutData:
+    obs: torch.Tensor
+    next_obs: torch.Tensor
+    aux: Optional[torch.Tensor]
+    next_aux: Optional[torch.Tensor]
+    actions: torch.Tensor
+    logprobs: torch.Tensor
+    rewards_ext: torch.Tensor
+    rewards_int: torch.Tensor
+    dones: torch.Tensor
+    masks: torch.Tensor
+    values_ext: torch.Tensor
+    values_int: torch.Tensor
+    returns_ext: torch.Tensor
+    returns_int: torch.Tensor
+    advantages: torch.Tensor
+    start_state: RecurrentState
+
+
+class RolloutBuffer:
+    def __init__(
+        self,
+        rollout_steps: int,
+        num_envs: int,
+        obs_shape: tuple[int, int, int],
+        aux_dim: int,
+        start_state: RecurrentState,
+        device: torch.device,
+    ) -> None:
+        c, h, w = obs_shape
+        t, n = rollout_steps, num_envs
+
+        self.obs = torch.zeros((t, n, c, h, w), dtype=torch.float32)
+        self.next_obs = torch.zeros((t, n, c, h, w), dtype=torch.float32)
+        self.aux = torch.zeros((t, n, aux_dim), dtype=torch.float32) if aux_dim > 0 else None
+        self.next_aux = torch.zeros((t, n, aux_dim), dtype=torch.float32) if aux_dim > 0 else None
+
+        self.actions = torch.zeros((t, n), dtype=torch.long)
+        self.logprobs = torch.zeros((t, n), dtype=torch.float32)
+        self.rewards_ext = torch.zeros((t, n), dtype=torch.float32)
+        self.rewards_int = torch.zeros((t, n), dtype=torch.float32)
+        self.dones = torch.zeros((t, n), dtype=torch.float32)
+        self.masks = torch.zeros((t, n), dtype=torch.float32)
+        self.values_ext = torch.zeros((t, n), dtype=torch.float32)
+        self.values_int = torch.zeros((t, n), dtype=torch.float32)
+
+        self.returns_ext = torch.zeros((t, n), dtype=torch.float32)
+        self.returns_int = torch.zeros((t, n), dtype=torch.float32)
+        self.advantages = torch.zeros((t, n), dtype=torch.float32)
+
+        self.rollout_steps = t
+        self.num_envs = n
+        self.aux_dim = aux_dim
+        self.device = device
+
+        self.start_state = RecurrentState(
+            hx=start_state.hx.detach().clone(),
+            cx=start_state.cx.detach().clone(),
         )
-        env_results.append(eval_result)
 
-    avg_result = EvalResult(
-        reward=float(np.mean([r.reward for r in env_results])),
-        distance=float(np.mean([r.distance for r in env_results])),
-        survival=int(np.mean([r.survival for r in env_results])),
-        reward_breakdown_avg={
-            k: float(np.mean([r.reward_breakdown_avg.get(k, 0.0) for r in env_results]))
-            for k in env_results[0].reward_breakdown_avg.keys()
-        },
-    )
-    return task.agent_idx, avg_result
+    def add(
+        self,
+        t: int,
+        obs: np.ndarray,
+        next_obs: np.ndarray,
+        aux: Optional[np.ndarray],
+        next_aux: Optional[np.ndarray],
+        actions: torch.Tensor,
+        logprobs: torch.Tensor,
+        rewards_ext: np.ndarray,
+        rewards_int: torch.Tensor,
+        dones: np.ndarray,
+        masks: np.ndarray,
+        values_ext: torch.Tensor,
+        values_int: torch.Tensor,
+    ) -> None:
+        self.obs[t] = torch.as_tensor(obs, dtype=torch.float32)
+        self.next_obs[t] = torch.as_tensor(next_obs, dtype=torch.float32)
+        if self.aux is not None and aux is not None:
+            self.aux[t] = torch.as_tensor(aux, dtype=torch.float32)
+        if self.next_aux is not None and next_aux is not None:
+            self.next_aux[t] = torch.as_tensor(next_aux, dtype=torch.float32)
+
+        self.actions[t] = actions.detach().cpu()
+        self.logprobs[t] = logprobs.detach().cpu()
+        self.rewards_ext[t] = torch.as_tensor(rewards_ext, dtype=torch.float32)
+        self.rewards_int[t] = rewards_int.detach().cpu().to(torch.float32)
+        self.dones[t] = torch.as_tensor(dones.astype(np.float32), dtype=torch.float32)
+        self.masks[t] = torch.as_tensor(masks.astype(np.float32), dtype=torch.float32)
+        self.values_ext[t] = values_ext.detach().cpu()
+        self.values_int[t] = values_int.detach().cpu()
+
+    def normalize_intrinsic_rewards(self, rms: RunningMeanStd) -> None:
+        raw = self.rewards_int.numpy().reshape(-1, 1)
+        rms.update(raw)
+        normalized = raw / np.sqrt(rms.var + 1e-8)
+        normalized = np.clip(normalized, -5.0, 5.0)
+        self.rewards_int = torch.as_tensor(normalized.reshape(self.rewards_int.shape), dtype=torch.float32)
+
+    def compute_returns_and_advantages(
+        self,
+        next_value_ext: torch.Tensor,
+        next_value_int: torch.Tensor,
+        gamma_ext: float,
+        gamma_int: float,
+        gae_lambda: float,
+        intrinsic_adv_coef: float,
+    ) -> None:
+        next_value_ext = next_value_ext.detach().cpu()
+        next_value_int = next_value_int.detach().cpu()
+
+        adv_ext = torch.zeros((self.num_envs,), dtype=torch.float32)
+        adv_int = torch.zeros((self.num_envs,), dtype=torch.float32)
+
+        for t in reversed(range(self.rollout_steps)):
+            next_nonterminal = 1.0 - self.dones[t]
+            if t == self.rollout_steps - 1:
+                next_values_ext_t = next_value_ext
+                next_values_int_t = next_value_int
+            else:
+                next_values_ext_t = self.values_ext[t + 1]
+                next_values_int_t = self.values_int[t + 1]
+
+            delta_ext = self.rewards_ext[t] + gamma_ext * next_values_ext_t * next_nonterminal - self.values_ext[t]
+            delta_int = self.rewards_int[t] + gamma_int * next_values_int_t * next_nonterminal - self.values_int[t]
+
+            adv_ext = delta_ext + gamma_ext * gae_lambda * next_nonterminal * adv_ext
+            adv_int = delta_int + gamma_int * gae_lambda * next_nonterminal * adv_int
+
+            self.returns_ext[t] = adv_ext + self.values_ext[t]
+            self.returns_int[t] = adv_int + self.values_int[t]
+
+        ext_flat = (self.returns_ext - self.values_ext).reshape(-1)
+        int_flat = (self.returns_int - self.values_int).reshape(-1)
+
+        ext_norm = (ext_flat - ext_flat.mean()) / (ext_flat.std() + 1e-8)
+        int_norm = (int_flat - int_flat.mean()) / (int_flat.std() + 1e-8)
+        combined = ext_norm + intrinsic_adv_coef * int_norm
+        self.advantages = combined.reshape(self.rollout_steps, self.num_envs)
+
+    def to_rollout_data(self) -> RolloutData:
+        return RolloutData(
+            obs=self.obs,
+            next_obs=self.next_obs,
+            aux=self.aux,
+            next_aux=self.next_aux,
+            actions=self.actions,
+            logprobs=self.logprobs,
+            rewards_ext=self.rewards_ext,
+            rewards_int=self.rewards_int,
+            dones=self.dones,
+            masks=self.masks,
+            values_ext=self.values_ext,
+            values_int=self.values_int,
+            returns_ext=self.returns_ext,
+            returns_int=self.returns_int,
+            advantages=self.advantages,
+            start_state=self.start_state,
+        )
 
 
-class EvolutionTrainer:
+class PPOTrainer:
     def __init__(self, config: TrainConfig) -> None:
         self.config = config
+        self.device = torch.device(config.device)
         self.metrics_logger = MetricsLogger(config.logging.logs_dir)
-        self.global_best_fitness = float("-inf")
-        self.global_best_agent: Optional[PopulationAgent] = None
-        self.global_best_generation = -1
 
         self._set_seeds(config.env.seed)
-        probe_env_id = (
-            config.env.env_ids[0]
-            if getattr(config.env, "env_ids", None)
-            else config.env.env_id
-        )
-        probe_env = MarioEnv(replace(config.env, env_id=probe_env_id), config.reward)
-        self.n_actions = probe_env.n_actions
+
+        probe_env = MarioEnv(config.env, config.reward)
+        self.n_actions = int(probe_env.n_actions)
         probe_env.close()
+
+        self.aux_dim = config.ppo.aux_dim if config.ppo.use_aux_input else 0
+        self.model = MarioActorCritic(
+            n_actions=self.n_actions,
+            input_channels=config.env.stack_frames,
+            aux_dim=self.aux_dim,
+            use_lstm=config.ppo.use_lstm,
+            lstm_hidden=config.ppo.lstm_hidden,
+        ).to(self.device)
+        self.rnd = RNDModel(in_dim=512 + self.aux_dim, rnd_dim=config.ppo.rnd_dim).to(self.device)
+
+        if config.ppo.torch_compile and hasattr(torch, "compile"):
+            self.model = torch.compile(self.model)  # type: ignore[assignment]
+
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=config.ppo.lr, eps=1e-5)
+        self.rnd_optimizer = torch.optim.Adam(self.rnd.predictor.parameters(), lr=config.ppo.rnd_lr)
+
+        self.use_amp = bool(config.ppo.amp and self.device.type == "cuda")
+        self.scaler = torch.cuda.amp.GradScaler(enabled=self.use_amp)
+
+        worker_env_ids = self._worker_env_ids()
+        self.vec_env = SubprocMarioVecEnv(
+            env_cfg_template=config.env,
+            reward_cfg=config.reward,
+            env_ids=worker_env_ids,
+            start_method="spawn",
+        )
+
+        init_seeds = [int(config.env.seed + i) for i in range(config.ppo.num_envs)]
+        self.obs, infos = self.vec_env.reset(seeds=init_seeds)
+        self.current_aux = self._build_aux(infos)
+        self.prev_dones = np.zeros((config.ppo.num_envs,), dtype=np.bool_)
+        self.rnn_state = self.model.initial_state(config.ppo.num_envs, self.device)
+
+        self.int_rms = RunningMeanStd(shape=(1,))
+
+        self.ep_rewards = np.zeros((config.ppo.num_envs,), dtype=np.float32)
+        self.ep_lengths = np.zeros((config.ppo.num_envs,), dtype=np.int32)
+        self.recent_rewards: deque[float] = deque(maxlen=200)
+        self.recent_lengths: deque[int] = deque(maxlen=200)
+        self.recent_distances: deque[float] = deque(maxlen=200)
+
+        self.best_checkpoint_score = float("-inf")
+        self.pbt_anchor_score = float("-inf")
 
     @staticmethod
     def _set_seeds(seed: int) -> None:
@@ -215,373 +388,462 @@ class EvolutionTrainer:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
 
-    def _initial_population(self) -> list[PopulationAgent]:
-        population = []
-        for _ in range(self.config.population.population_size):
-            population.append(
-                PopulationAgent(
-                    input_channels=self.config.env.stack_frames,
-                    n_actions=self.n_actions,
-                    device=self.config.device,
-                )
+    def _worker_env_ids(self) -> list[str]:
+        env_pool = self.config.env.env_ids if self.config.env.env_ids else [self.config.env.env_id]
+        ids: list[str] = []
+        for i in range(self.config.ppo.num_envs):
+            ids.append(env_pool[i % len(env_pool)])
+        return ids
+
+    def _build_aux(self, infos: list[dict[str, Any]]) -> Optional[np.ndarray]:
+        if self.aux_dim <= 0:
+            return None
+        rows: list[list[float]] = []
+        for info in infos:
+            m = RewardShaper.extract_metrics(info or {})
+            rows.append(
+                [
+                    float(np.clip(m.get("x_pos", 0.0) / 4000.0, -1.0, 2.0)),
+                    float(np.clip(m.get("score", 0.0) / 6000.0, -1.0, 5.0)),
+                    float(np.clip(m.get("timer", 0.0) / 400.0, 0.0, 1.0)),
+                    float(np.clip(m.get("lives", 2.0) / 3.0, 0.0, 1.0)),
+                ]
             )
-        return population
+        return np.asarray(rows, dtype=np.float32)
 
-    def _evaluate_agent(
-        self,
-        agent: PopulationAgent,
-        force_render: bool,
-        capture_frames: bool = False,
-        episode_seed: Optional[int] = None,
-        env_id: Optional[str] = None,
-    ) -> tuple[EvalResult, list[np.ndarray]]:
-        env_config = self.config.env
-        if env_id is not None:
-            env_config = replace(env_config, env_id=env_id)
-        env = MarioEnv(env_config, self.config.reward)
-        state, info = env.reset(seed=episode_seed)
-        done = False
-        captured_frames: list[np.ndarray] = []
+    def _autocast(self):
+        if self.use_amp:
+            return torch.cuda.amp.autocast()
+        return nullcontext()
 
-        if capture_frames:
-            first_frame = env.get_last_raw_frame()
-            if first_frame is not None:
-                captured_frames.append(first_frame)
+    def _intrinsic_coef(self, update: int) -> float:
+        start = float(self.config.ppo.rnd_coef_start)
+        end = float(self.config.ppo.rnd_coef_end)
+        anneal = max(1, int(self.config.ppo.rnd_anneal_updates))
+        frac = min(1.0, update / float(anneal))
+        return start + frac * (end - start)
 
-        total_reward = 0.0
-        prev_x: Optional[float] = None
-        segment_start_x: Optional[float] = None
-        segment_best_x: Optional[float] = None
-        global_offset: float = 0.0
-        best_global_progress: float = 0.0
-        steps = 0
-
-        reward_totals = {
-            "progress": 0.0,
-            "score": 0.0,
-            "survival": 0.0,
-            "stillness": 0.0,
-            "death": 0.0,
-            "left_penalty": 0.0,
-            "jump_bonus": 0.0,
-        }
-
-        render_agent = (
-            self.config.env.render
-            and (self.config.env.render_all_agents or force_render)
+    def _collect_rollout(self) -> tuple[RolloutBuffer, torch.Tensor, torch.Tensor]:
+        ppo_cfg = self.config.ppo
+        buffer = RolloutBuffer(
+            rollout_steps=ppo_cfg.rollout_steps,
+            num_envs=ppo_cfg.num_envs,
+            obs_shape=(self.config.env.stack_frames, self.config.env.frame_height, self.config.env.frame_width),
+            aux_dim=self.aux_dim,
+            start_state=self.rnn_state,
+            device=self.device,
         )
 
-        while not done:
-            action_idx = agent.act(state)
-            state, reward, done, info, breakdown = env.step(action_idx, render=render_agent)
+        for t in range(ppo_cfg.rollout_steps):
+            mask_np = 1.0 - self.prev_dones.astype(np.float32)
+            mask_t = torch.as_tensor(mask_np, dtype=torch.float32, device=self.device)
 
-            if capture_frames:
-                latest_frame = env.get_last_raw_frame()
-                if latest_frame is not None:
-                    captured_frames.append(latest_frame)
+            obs_t = torch.as_tensor(self.obs, dtype=torch.float32, device=self.device)
+            aux_t = (
+                torch.as_tensor(self.current_aux, dtype=torch.float32, device=self.device)
+                if self.current_aux is not None
+                else None
+            )
 
-            steps += 1
-            total_reward += reward
+            with torch.no_grad():
+                with self._autocast():
+                    logits, values_ext, values_int, next_state = self.model.forward_step(
+                        obs=obs_t,
+                        aux=aux_t,
+                        state=self.rnn_state,
+                        mask=mask_t,
+                    )
+                dist = Categorical(logits=logits)
+                actions = dist.sample()
+                logprobs = dist.log_prob(actions)
 
-            metrics = RewardShaper.extract_metrics(info)
+            next_obs, rewards_ext, dones, infos = self.vec_env.step(actions.detach().cpu().numpy())
+            next_aux = self._build_aux(infos)
 
-            curr_x = float(metrics.get("x_pos", 0.0))
-            if prev_x is None:
-                prev_x = curr_x
-                segment_start_x = curr_x
-                segment_best_x = curr_x
+            next_obs_t = torch.as_tensor(next_obs, dtype=torch.float32, device=self.device)
+            next_aux_t = (
+                torch.as_tensor(next_aux, dtype=torch.float32, device=self.device)
+                if next_aux is not None
+                else None
+            )
+            with torch.no_grad():
+                encoded_next = self.model.encode(next_obs_t, next_aux_t).detach()
+                rnd_pred, rnd_target = self.rnd(encoded_next)
+                rewards_int = ((rnd_pred - rnd_target) ** 2).mean(dim=1)
 
-            if segment_start_x is None:
-                segment_start_x = curr_x
-            if segment_best_x is None:
-                segment_best_x = curr_x
+            buffer.add(
+                t=t,
+                obs=self.obs,
+                next_obs=next_obs,
+                aux=self.current_aux,
+                next_aux=next_aux,
+                actions=actions,
+                logprobs=logprobs,
+                rewards_ext=rewards_ext,
+                rewards_int=rewards_int,
+                dones=dones,
+                masks=mask_np,
+                values_ext=values_ext,
+                values_int=values_int,
+            )
 
-            # Detect room/warp x_pos resets.
-            dx_raw = curr_x - prev_x
-            transition_reset = dx_raw < float(self.config.reward.transition_reset_dx_threshold)
+            self.ep_rewards += rewards_ext
+            self.ep_lengths += 1
+            for i, done in enumerate(dones):
+                if bool(done):
+                    self.recent_rewards.append(float(self.ep_rewards[i]))
+                    self.recent_lengths.append(int(self.ep_lengths[i]))
+                    x_pos = float(RewardShaper.extract_metrics(infos[i] or {}).get("x_pos", 0.0))
+                    self.recent_distances.append(x_pos)
+                    self.ep_rewards[i] = 0.0
+                    self.ep_lengths[i] = 0
 
-            segment_best_x = max(segment_best_x, curr_x)
-            if transition_reset:
-                segment_advance = float(segment_best_x - segment_start_x)
-                if segment_advance >= float(self.config.reward.transition_min_segment_advance):
-                    global_offset += segment_advance
-                segment_start_x = curr_x
-                segment_best_x = curr_x
+            self.obs = next_obs
+            self.current_aux = next_aux
+            self.prev_dones = dones
+            self.rnn_state = next_state
 
-            curr_global_progress = global_offset + (curr_x - segment_start_x)
-            best_global_progress = max(best_global_progress, curr_global_progress)
+        mask_np = 1.0 - self.prev_dones.astype(np.float32)
+        mask_t = torch.as_tensor(mask_np, dtype=torch.float32, device=self.device)
+        obs_t = torch.as_tensor(self.obs, dtype=torch.float32, device=self.device)
+        aux_t = (
+            torch.as_tensor(self.current_aux, dtype=torch.float32, device=self.device)
+            if self.current_aux is not None
+            else None
+        )
+        with torch.no_grad():
+            with self._autocast():
+                _, next_value_ext, next_value_int, _ = self.model.forward_step(
+                    obs=obs_t,
+                    aux=aux_t,
+                    state=self.rnn_state,
+                    mask=mask_t,
+                )
 
-            prev_x = curr_x
+        return buffer, next_value_ext, next_value_int
 
-            reward_totals["progress"] += breakdown.progress
-            reward_totals["score"] += breakdown.score
-            reward_totals["survival"] += breakdown.survival
-            reward_totals["stillness"] += breakdown.stillness
-            reward_totals["death"] += breakdown.death
-            reward_totals["left_penalty"] += breakdown.left_penalty
-            reward_totals["jump_bonus"] += breakdown.jump_bonus
+    def _iter_env_minibatches(self, rollout: RolloutData):
+        n_envs = self.config.ppo.num_envs
+        indices = np.arange(n_envs)
+        np.random.shuffle(indices)
+        batch_size = max(1, n_envs // self.config.ppo.minibatches)
 
-            if (
-                self.config.population.early_stop_weak_agents
-                and steps >= self.config.population.weak_agent_min_steps
-                and float(best_global_progress) < self.config.population.weak_agent_min_distance
-            ):
+        for start in range(0, n_envs, batch_size):
+            env_idx = indices[start : start + batch_size]
+            init_state = RecurrentState(
+                hx=rollout.start_state.hx[:, env_idx].to(self.device)
+                if rollout.start_state.hx.numel() > 0
+                else rollout.start_state.hx,
+                cx=rollout.start_state.cx[:, env_idx].to(self.device)
+                if rollout.start_state.cx.numel() > 0
+                else rollout.start_state.cx,
+            )
+            yield {
+                "obs": rollout.obs[:, env_idx].to(self.device),
+                "next_obs": rollout.next_obs[:, env_idx].to(self.device),
+                "aux": rollout.aux[:, env_idx].to(self.device) if rollout.aux is not None else None,
+                "next_aux": rollout.next_aux[:, env_idx].to(self.device) if rollout.next_aux is not None else None,
+                "actions": rollout.actions[:, env_idx].to(self.device),
+                "old_logprobs": rollout.logprobs[:, env_idx].to(self.device),
+                "returns_ext": rollout.returns_ext[:, env_idx].to(self.device),
+                "returns_int": rollout.returns_int[:, env_idx].to(self.device),
+                "advantages": rollout.advantages[:, env_idx].to(self.device),
+                "masks": rollout.masks[:, env_idx].to(self.device),
+                "init_state": init_state,
+            }
+
+    def _ppo_update(self, rollout: RolloutData, intrinsic_coef: float) -> dict[str, float]:
+        losses: dict[str, float] = {
+            "policy": 0.0,
+            "value": 0.0,
+            "entropy": 0.0,
+            "rnd": 0.0,
+            "kl": 0.0,
+        }
+        updates = 0
+
+        for _ in range(self.config.ppo.epochs):
+            stop_early = False
+            for batch in self._iter_env_minibatches(rollout):
+                logits_seq: list[torch.Tensor] = []
+                v_ext_seq: list[torch.Tensor] = []
+                v_int_seq: list[torch.Tensor] = []
+
+                state = batch["init_state"]
+                t_steps = batch["obs"].shape[0]
+
+                with self._autocast():
+                    for t in range(t_steps):
+                        logits_t, v_ext_t, v_int_t, state = self.model.forward_step(
+                            obs=batch["obs"][t],
+                            aux=batch["aux"][t] if batch["aux"] is not None else None,
+                            state=state,
+                            mask=batch["masks"][t],
+                        )
+                        logits_seq.append(logits_t)
+                        v_ext_seq.append(v_ext_t)
+                        v_int_seq.append(v_int_t)
+
+                    logits = torch.cat(logits_seq, dim=0)
+                    v_ext = torch.cat(v_ext_seq, dim=0)
+                    v_int = torch.cat(v_int_seq, dim=0)
+
+                    actions = batch["actions"].reshape(-1)
+                    old_logprobs = batch["old_logprobs"].reshape(-1)
+                    advantages = batch["advantages"].reshape(-1)
+                    returns_ext = batch["returns_ext"].reshape(-1)
+                    returns_int = batch["returns_int"].reshape(-1)
+
+                    dist = Categorical(logits=logits)
+                    new_logprobs = dist.log_prob(actions)
+                    entropy = dist.entropy().mean()
+
+                    ratio = torch.exp(new_logprobs - old_logprobs)
+                    clipped_ratio = torch.clamp(
+                        ratio,
+                        1.0 - self.config.ppo.clip_range,
+                        1.0 + self.config.ppo.clip_range,
+                    )
+                    policy_loss = -torch.min(ratio * advantages, clipped_ratio * advantages).mean()
+
+                    value_loss_ext = F.mse_loss(v_ext, returns_ext)
+                    value_loss_int = F.mse_loss(v_int, returns_int)
+                    value_loss = value_loss_ext + value_loss_int
+
+                    encoded_next = self.model.encode(
+                        batch["next_obs"].reshape(-1, *batch["next_obs"].shape[2:]),
+                        batch["next_aux"].reshape(-1, batch["next_aux"].shape[-1])
+                        if batch["next_aux"] is not None
+                        else None,
+                    ).detach()
+                    rnd_pred, rnd_target = self.rnd(encoded_next)
+                    rnd_loss = F.mse_loss(rnd_pred, rnd_target)
+
+                    total_loss = (
+                        policy_loss
+                        + self.config.ppo.vf_coef * value_loss
+                        + intrinsic_coef * rnd_loss
+                        - self.config.ppo.entropy_coef * entropy
+                    )
+
+                self.optimizer.zero_grad(set_to_none=True)
+                self.rnd_optimizer.zero_grad(set_to_none=True)
+
+                if self.use_amp:
+                    self.scaler.scale(total_loss).backward()
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.ppo.max_grad_norm)
+                    self.scaler.step(self.optimizer)
+                    self.scaler.step(self.rnd_optimizer)
+                    self.scaler.update()
+                else:
+                    total_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.ppo.max_grad_norm)
+                    self.optimizer.step()
+                    self.rnd_optimizer.step()
+
+                approx_kl = torch.mean(old_logprobs - new_logprobs).abs().item()
+                losses["policy"] += float(policy_loss.item())
+                losses["value"] += float(value_loss.item())
+                losses["entropy"] += float(entropy.item())
+                losses["rnd"] += float(rnd_loss.item())
+                losses["kl"] += float(approx_kl)
+                updates += 1
+
+                if approx_kl > self.config.ppo.target_kl * 1.5:
+                    stop_early = True
+                    break
+
+            if stop_early:
                 break
 
-        env.close()
-        avg_breakdown = {k: v / max(1, steps) for k, v in reward_totals.items()}
-        eval_result = EvalResult(
-            reward=float(total_reward),
-            distance=float(best_global_progress),
-            survival=steps,
-            reward_breakdown_avg=avg_breakdown,
-        )
-        return eval_result, captured_frames
+        if updates > 0:
+            for key in losses:
+                losses[key] /= updates
+        return losses
 
-    def _evaluate_population_parallel(
-        self,
-        population: list[PopulationAgent],
-        env_ids_for_generation: list[str],
-        generation: int,
-    ) -> list[EvalResult]:
-        pop_cfg = self.config.population
-        num_workers = max(1, int(pop_cfg.num_workers))
-        if num_workers <= 1:
-            serial_results: list[EvalResult] = []
-            eval_iter = tqdm(
-                range(len(population)),
-                desc=f"Generation {generation}/{self.config.population.generations}",
-                leave=False,
-            )
-            for agent_idx in eval_iter:
-                env_results: list[EvalResult] = []
-                for env_j, env_id in enumerate(env_ids_for_generation):
-                    episode_seed = int(self.config.env.seed + generation * 100_000 + agent_idx * 10 + env_j)
-                    eval_result, _ = self._evaluate_agent(
-                        population[agent_idx],
-                        force_render=False,
-                        capture_frames=False,
-                        episode_seed=episode_seed,
-                        env_id=env_id,
-                    )
-                    env_results.append(eval_result)
-                avg_result = EvalResult(
-                    reward=float(np.mean([r.reward for r in env_results])),
-                    distance=float(np.mean([r.distance for r in env_results])),
-                    survival=int(np.mean([r.survival for r in env_results])),
-                    reward_breakdown_avg={
-                        k: float(np.mean([r.reward_breakdown_avg.get(k, 0.0) for r in env_results]))
-                        for k in env_results[0].reward_breakdown_avg.keys()
-                    },
-                )
-                serial_results.append(avg_result)
-                eval_iter.set_postfix({"reward": f"{avg_result.reward:.2f}", "dist": f"{avg_result.distance:.1f}"})
-            eval_iter.close()
-            return serial_results
+    def _evaluate_policy(self) -> dict[str, float]:
+        eval_env_ids = self.config.env.env_ids if self.config.env.env_ids else [self.config.env.env_id]
 
-        tasks: list[EvalTask] = []
-        for agent_idx, agent in enumerate(population):
-            seeds = [
-                int(self.config.env.seed + generation * 100_000 + agent_idx * 10 + env_j)
-                for env_j in range(len(env_ids_for_generation))
-            ]
-            tasks.append(
-                EvalTask(
-                    agent_idx=agent_idx,
-                    model_state_dict=_state_dict_to_numpy(agent.model.state_dict()),
-                    env_ids=list(env_ids_for_generation),
-                    seeds=seeds,
-                    env_config=copy.deepcopy(self.config.env),
-                    reward_config=copy.deepcopy(self.config.reward),
-                    early_stop_weak_agents=bool(pop_cfg.early_stop_weak_agents),
-                    weak_agent_min_steps=int(pop_cfg.weak_agent_min_steps),
-                    weak_agent_min_distance=float(pop_cfg.weak_agent_min_distance),
-                    stack_frames=int(self.config.env.stack_frames),
-                    n_actions=int(self.n_actions),
-                )
-            )
+        rewards: list[float] = []
+        distances: list[float] = []
+        survivals: list[int] = []
+        completions: list[float] = []
 
-        ctx = mp.get_context(pop_cfg.mp_start_method)
-        collected: list[Optional[EvalResult]] = [None] * len(population)
+        for env_id in eval_env_ids:
+            env_cfg = copy.deepcopy(self.config.env)
+            env_cfg.env_id = env_id
+            env = MarioEnv(env_cfg, self.config.reward)
 
-        print(
-            f"Parallel rollout evaluation: workers={num_workers}, "
-            f"start_method={pop_cfg.mp_start_method}, envs_per_agent={len(env_ids_for_generation)}"
-        )
+            obs, info = env.reset(seed=self.config.env.seed)
+            done = False
+            total_reward = 0.0
+            steps = 0
+            best_x = 0.0
+            completed = 0.0
 
-        with ProcessPoolExecutor(
-            max_workers=num_workers,
-            mp_context=ctx,
-            initializer=_pool_worker_init,
-        ) as executor:
-            # Keep the process queue bounded to avoid excessive IPC objects/fds.
-            max_in_flight = max(num_workers * 2, 1)
-            next_task_idx = 0
-            in_flight = set()
+            state = self.model.initial_state(batch_size=1, device=self.device)
+            prev_done = np.array([False], dtype=np.bool_)
 
-            while next_task_idx < len(tasks) and len(in_flight) < max_in_flight:
-                in_flight.add(executor.submit(_evaluate_agent_task, tasks[next_task_idx]))
-                next_task_idx += 1
+            while not done:
+                mask = torch.as_tensor(1.0 - prev_done.astype(np.float32), dtype=torch.float32, device=self.device)
+                obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
+                aux = self._build_aux([info])
+                aux_t = torch.as_tensor(aux, dtype=torch.float32, device=self.device) if aux is not None else None
 
-            progress = tqdm(
-                total=len(tasks),
-                desc=f"Generation {generation}/{self.config.population.generations}",
-                leave=False,
-            )
+                with torch.no_grad():
+                    logits, _, _, state = self.model.forward_step(obs_t, aux_t, state, mask)
+                    action = int(torch.argmax(logits, dim=1).item())
 
-            while in_flight:
-                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    agent_idx, result = fut.result()
-                    collected[agent_idx] = result
-                    progress.set_postfix({"reward": f"{result.reward:.2f}", "dist": f"{result.distance:.1f}"})
-                    progress.update(1)
+                obs, reward, done, info, _ = env.step(action, render=self.config.env.render)
+                total_reward += float(reward)
+                steps += 1
+                best_x = max(best_x, float(RewardShaper.extract_metrics(info or {}).get("x_pos", 0.0)))
+                if done and bool(info.get("flag_get", False)):
+                    completed = 1.0
+                prev_done = np.array([done], dtype=np.bool_)
 
-                while next_task_idx < len(tasks) and len(in_flight) < max_in_flight:
-                    in_flight.add(executor.submit(_evaluate_agent_task, tasks[next_task_idx]))
-                    next_task_idx += 1
+            env.close()
+            rewards.append(total_reward)
+            distances.append(best_x)
+            survivals.append(steps)
+            completions.append(completed)
 
-            progress.close()
+        return {
+            "avg_reward": float(np.mean(rewards) if rewards else 0.0),
+            "avg_distance": float(np.mean(distances) if distances else 0.0),
+            "avg_survival": float(np.mean(survivals) if survivals else 0.0),
+            "completion_rate": float(np.mean(completions) if completions else 0.0),
+            "max_reward": float(np.max(rewards) if rewards else 0.0),
+            "max_distance": float(np.max(distances) if distances else 0.0),
+            "max_survival": float(np.max(survivals) if survivals else 0.0),
+        }
 
-        missing = [idx for idx, item in enumerate(collected) if item is None]
-        if missing:
-            raise RuntimeError(f"Parallel evaluation failed for agent indices: {missing}")
-        return [item for item in collected if item is not None]
+    def _pbt_perturb(self, update: int, eval_score: float) -> None:
+        if not self.config.pbt.enabled:
+            return
+        if update % int(self.config.pbt.interval_updates) != 0:
+            return
 
-    @staticmethod
-    def _fitness(result: EvalResult) -> float:
-        return result.reward + 0.05 * result.distance + 0.01 * result.survival
+        if eval_score > self.pbt_anchor_score:
+            self.pbt_anchor_score = eval_score
+            return
 
-    def _save_agent(self, agent: PopulationAgent, generation: int, filename: str) -> None:
-        ckpt_path = Path(self.config.logging.checkpoints_dir) / filename
-        torch.save(
-            {
-                "generation": generation,
-                "model_state_dict": agent.model.state_dict(),
-                "n_actions": self.n_actions,
-                "stack_frames": self.config.env.stack_frames,
+        factors = list(self.config.pbt.perturb_factors)
+        lr_factor = random.choice(factors)
+        ent_factor = random.choice(factors)
+        clip_factor = random.choice(factors)
+
+        self.config.ppo.lr = float(np.clip(self.config.ppo.lr * lr_factor, 1e-5, 1e-3))
+        self.config.ppo.entropy_coef = float(np.clip(self.config.ppo.entropy_coef * ent_factor, 1e-4, 0.05))
+        self.config.ppo.clip_range = float(np.clip(self.config.ppo.clip_range * clip_factor, 0.05, 0.3))
+
+        for group in self.optimizer.param_groups:
+            group["lr"] = self.config.ppo.lr
+
+        self.pbt_anchor_score = max(self.pbt_anchor_score, eval_score)
+
+    def _checkpoint_payload(self, update: int) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "update": update,
+            "policy_state_dict": self.model.state_dict(),
+            "rnd_predictor_state_dict": self.rnd.predictor.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "rnd_optimizer_state_dict": self.rnd_optimizer.state_dict(),
+            "n_actions": self.n_actions,
+            "stack_frames": self.config.env.stack_frames,
+            "policy_kwargs": {
+                "input_channels": self.config.env.stack_frames,
+                "aux_dim": self.aux_dim,
+                "use_lstm": bool(self.config.ppo.use_lstm),
+                "lstm_hidden": int(self.config.ppo.lstm_hidden),
             },
-            ckpt_path,
-        )
+        }
 
-    def _next_generation(self, ranked_population: list[tuple[PopulationAgent, EvalResult]]) -> list[PopulationAgent]:
-        pop_cfg = self.config.population
-        size = pop_cfg.population_size
-        elite_count = max(1, int(size * pop_cfg.elite_fraction))
-        parent_pool_count = max(2, int(size * pop_cfg.selection_top_fraction))
+        if (not self.config.ppo.use_lstm) and (self.aux_dim == 0):
+            compat = MarioCNNPolicy(input_channels=self.config.env.stack_frames, n_actions=self.n_actions)
+            mapped = {f"policy.{k}": v for k, v in self.model.state_dict().items()}
+            compat.load_state_dict(mapped, strict=False)
+            payload["model_state_dict"] = compat.state_dict()
 
-        elites = [agent.clone() for agent, _ in ranked_population[:elite_count]]
-        parent_pool = [agent for agent, _ in ranked_population[:parent_pool_count]]
+        return payload
 
-        next_population: list[PopulationAgent] = list(elites)
-        while len(next_population) < size:
-            p1, p2 = sample_parents(parent_pool)
-            if random.random() < pop_cfg.crossover_rate:
-                child = PopulationAgent.crossover(p1, p2)
-            else:
-                child = p1.clone()
-            child.mutate(pop_cfg.mutation_rate, pop_cfg.mutation_std)
-            next_population.append(child)
-
-        return next_population
+    def _save_checkpoint(self, filename: str, update: int) -> None:
+        ckpt_path = Path(self.config.logging.checkpoints_dir) / filename
+        torch.save(self._checkpoint_payload(update), ckpt_path)
 
     def train(self) -> None:
-        population = self._initial_population()
-        for generation in range(1, self.config.population.generations + 1):
-            env_ids = getattr(self.config.env, "env_ids", [])
-            if env_ids:
-                k = min(len(env_ids), int(getattr(self.config.env, "envs_per_eval", 1)))
-                start = ((generation - 1) * k) % len(env_ids)
-                env_ids_for_generation = [env_ids[(start + i) % len(env_ids)] for i in range(k)]
-            else:
-                env_ids_for_generation = [self.config.env.env_id]
-
-            # For video/replay we pick a stable env to render from.
-            active_env_id = env_ids_for_generation[0]
-            eval_results = self._evaluate_population_parallel(
-                population=population,
-                env_ids_for_generation=env_ids_for_generation,
-                generation=generation,
-            )
-            results: list[tuple[PopulationAgent, EvalResult]] = [
-                (population[i], eval_results[i]) for i in range(len(population))
-            ]
-
-            ranked = sorted(results, key=lambda pair: self._fitness(pair[1]), reverse=True)
-            best_agent, best_result = ranked[0]
-
-            should_replay_best = self.config.env.render and self.config.env.render_best_only
-            should_capture_video = self.config.logging.save_videos
-            video_top_k = min(self.config.logging.video_top_k_agents, len(ranked))
-
-            if should_replay_best or should_capture_video:
-                print(
-                    f"Rendering generation {generation} best agent | "
-                    f"reward={best_result.reward:.2f}, distance={best_result.distance:.1f}, "
-                    f"survival={best_result.survival}"
+        try:
+            update_iter = tqdm(range(1, self.config.ppo.total_updates + 1), desc="PPO updates")
+            for update in update_iter:
+                intrinsic_coef = self._intrinsic_coef(update)
+                rollout_buffer, next_v_ext, next_v_int = self._collect_rollout()
+                rollout_buffer.normalize_intrinsic_rewards(self.int_rms)
+                rollout_buffer.compute_returns_and_advantages(
+                    next_value_ext=next_v_ext,
+                    next_value_int=next_v_int,
+                    gamma_ext=self.config.ppo.gamma_ext,
+                    gamma_int=self.config.ppo.gamma_int,
+                    gae_lambda=self.config.ppo.gae_lambda,
+                    intrinsic_adv_coef=intrinsic_coef,
                 )
-                _, replay_frames = self._evaluate_agent(
-                    best_agent,
-                    force_render=should_replay_best,
-                    capture_frames=should_capture_video,
-                    episode_seed=int(self.config.env.seed + generation * 100_000 + 9999),
-                    env_id=active_env_id,
+                rollout = rollout_buffer.to_rollout_data()
+                loss_stats = self._ppo_update(rollout, intrinsic_coef=intrinsic_coef)
+
+                avg_train_reward = float(np.mean(self.recent_rewards)) if self.recent_rewards else 0.0
+                avg_train_distance = float(np.mean(self.recent_distances)) if self.recent_distances else 0.0
+                update_iter.set_postfix(
+                    {
+                        "train_r": f"{avg_train_reward:.2f}",
+                        "train_x": f"{avg_train_distance:.1f}",
+                        "pi": f"{loss_stats['policy']:.3f}",
+                        "kl": f"{loss_stats['kl']:.4f}",
+                    }
                 )
-                if should_capture_video:
-                    top_episodes: list[list[np.ndarray]] = []
-                    if replay_frames:
-                        top_episodes.append(replay_frames)
 
-                    for agent_rank in range(1, video_top_k):
-                        candidate_agent, _ = ranked[agent_rank]
-                        _, candidate_frames = self._evaluate_agent(
-                            candidate_agent,
-                            force_render=False,
-                            capture_frames=True,
-                            episode_seed=int(self.config.env.seed + generation * 100_000 + 10_000 + agent_rank),
-                            env_id=active_env_id,
-                        )
-                        if candidate_frames:
-                            top_episodes.append(candidate_frames)
+                if update % self.config.ppo.eval_interval == 0:
+                    eval_stats = self._evaluate_policy()
+                    eval_score = (
+                        1000.0 * eval_stats["completion_rate"]
+                        + eval_stats["avg_distance"]
+                        + 0.01 * eval_stats["avg_reward"]
+                    )
 
-                    merged_frames = combine_parallel_episode_grid(top_episodes, max_cols=5, gutter=2)
-                    video_path = Path(self.config.logging.videos_dir) / f"gen_{generation:04d}_best.gif"
-                    save_gif(merged_frames, str(video_path), fps=30)
+                    self._pbt_perturb(update, eval_score)
 
-            if self._fitness(best_result) > self.global_best_fitness:
-                self.global_best_fitness = self._fitness(best_result)
-                self.global_best_agent = best_agent.clone()
-                self.global_best_generation = generation
-                self._save_agent(best_agent, generation, "best_overall.pt")
+                    row = {
+                        "generation": update,
+                        "envs": ",".join(self.config.env.env_ids if self.config.env.env_ids else [self.config.env.env_id]),
+                        "max_reward": eval_stats["max_reward"],
+                        "avg_reward": eval_stats["avg_reward"],
+                        "max_distance": eval_stats["max_distance"],
+                        "avg_distance": eval_stats["avg_distance"],
+                        "max_survival": eval_stats["max_survival"],
+                        "avg_survival": eval_stats["avg_survival"],
+                        "max_fitness": eval_score,
+                        "avg_fitness": eval_score,
+                    }
+                    self.metrics_logger.log_generation(row)
 
-            if self.config.logging.save_best_every_generation:
-                self._save_agent(best_agent, generation, f"gen_{generation:04d}_best.pt")
+                    if eval_score > self.best_checkpoint_score:
+                        self.best_checkpoint_score = eval_score
+                        if self.config.logging.save_best_every_eval:
+                            self._save_checkpoint("best_overall.pt", update)
 
-            rewards = np.array([res.reward for _, res in ranked], dtype=np.float32)
-            distances = np.array([res.distance for _, res in ranked], dtype=np.float32)
-            survivals = np.array([res.survival for _, res in ranked], dtype=np.float32)
-            fitnesses = np.array([self._fitness(res) for _, res in ranked], dtype=np.float32)
+                    if update % self.config.ppo.save_interval == 0:
+                        self._save_checkpoint(f"update_{update:05d}.pt", update)
 
-            row = {
-                "generation": generation,
-                "envs": ",".join(env_ids_for_generation),
-                "max_reward": float(np.max(rewards)),
-                "avg_reward": float(np.mean(rewards)),
-                "max_distance": float(np.max(distances)),
-                "avg_distance": float(np.mean(distances)),
-                "max_survival": float(np.max(survivals)),
-                "avg_survival": float(np.mean(survivals)),
-                "max_fitness": float(np.max(fitnesses)),
-                "avg_fitness": float(np.mean(fitnesses)),
-            }
-            self.metrics_logger.log_generation(row)
+                    print(
+                        f"Update {update}: eval_reward={eval_stats['avg_reward']:.2f}, "
+                        f"eval_distance={eval_stats['avg_distance']:.1f}, "
+                        f"completion={eval_stats['completion_rate']:.3f}, "
+                        f"score={eval_score:.2f}"
+                    )
 
-            print(
-                f"Generation {generation}: "
-                f"max_reward={row['max_reward']:.2f}, avg_reward={row['avg_reward']:.2f}, "
-                f"max_distance={row['max_distance']:.1f}, avg_distance={row['avg_distance']:.1f}"
-            )
+            save_training_plots(self.metrics_logger.rows, self.config.logging.plots_dir)
+        finally:
+            self.vec_env.close()
 
-            population = self._next_generation(ranked)
 
-        save_training_plots(self.metrics_logger.rows, self.config.logging.plots_dir)
+# Backward compatibility alias for older imports.
+EvolutionTrainer = PPOTrainer

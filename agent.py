@@ -17,13 +17,15 @@ class PopulationAgent:
         device: str,
     ) -> None:
         self.device = torch.device(device)
+        self.input_channels = int(input_channels)
+        self.n_actions = int(n_actions)
         self.model = MarioCNNPolicy(input_channels=input_channels, n_actions=n_actions).to(self.device)
         self.model.eval()
 
     def clone(self) -> "PopulationAgent":
         cloned = PopulationAgent(
-            input_channels=self.model.features[0].in_channels,
-            n_actions=self.model.head[-1].out_features,
+            input_channels=self.input_channels,
+            n_actions=self.n_actions,
             device=str(self.device),
         )
         cloned.model.load_state_dict(copy.deepcopy(self.model.state_dict()))
