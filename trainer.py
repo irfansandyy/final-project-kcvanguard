@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import copy
 import multiprocessing as mp
+import os
 import random
 from collections import deque
 from typing import Any, Optional
@@ -24,6 +25,16 @@ from utils.plotting import save_training_plots
 from utils.reward import RewardShaper
 
 silence_gym_noise()
+
+
+def _pack_obs_u8(obs: np.ndarray) -> np.ndarray:
+    # Pipe IPC is a major hotspot; ship uint8 observations to cut payload size.
+    if obs.dtype == np.uint8:
+        return obs
+    max_val = float(np.max(obs)) if obs.size > 0 else 0.0
+    scale = 255.0 if max_val <= 1.5 else 1.0
+    obs_u8 = np.clip(obs * scale, 0.0, 255.0).astype(np.uint8)
+    return obs_u8
 
 
 class RunningMeanStd:
@@ -72,13 +83,13 @@ def _worker_process(
             if cmd == "reset":
                 seed = data
                 obs, info = env.reset(seed=seed)
-                conn.send((obs, info))
+                conn.send((_pack_obs_u8(obs), info))
             elif cmd == "step":
                 action = int(data)
                 obs, reward, done, info, _ = env.step(action, render=False)
                 if done:
                     obs, _ = env.reset(seed=None)
-                conn.send((obs, float(reward), bool(done), info))
+                conn.send((_pack_obs_u8(obs), float(reward), bool(done), info))
             elif cmd == "close":
                 env.close()
                 conn.close()
@@ -98,14 +109,18 @@ class SubprocMarioVecEnv:
         env_cfg_template: Any,
         reward_cfg: Any,
         env_ids: list[str],
-        start_method: str = "spawn",
+        start_method: Optional[str] = None,
     ) -> None:
         self.n_envs = len(env_ids)
         self._closed = False
 
+        if start_method is None:
+            start_method = "fork" if os.name == "posix" else "spawn"
+
         ctx = mp.get_context(start_method)
         self.parent_conns: list[Any] = []
         self.processes: list[mp.Process] = []
+        self._conn_to_idx: dict[Any, int] = {}
 
         for env_id in env_ids:
             env_cfg = copy.deepcopy(env_cfg_template)
@@ -120,6 +135,7 @@ class SubprocMarioVecEnv:
             )
             process.start()
             child_conn.close()
+            self._conn_to_idx[parent_conn] = len(self.parent_conns)
             self.parent_conns.append(parent_conn)
             self.processes.append(process)
 
@@ -132,7 +148,13 @@ class SubprocMarioVecEnv:
             seeds = [None for _ in range(self.n_envs)]
         for conn, seed in zip(self.parent_conns, seeds):
             conn.send(("reset", seed))
-        results = [conn.recv() for conn in self.parent_conns]
+        results: list[Any] = [None] * self.n_envs
+        pending = set(self.parent_conns)
+        while pending:
+            ready = mp.connection.wait(pending)
+            for conn in ready:
+                results[self._conn_to_idx[conn]] = conn.recv()
+                pending.remove(conn)
         obs = np.stack([r[0] for r in results], axis=0)
         infos = [r[1] for r in results]
         return obs, infos
@@ -140,7 +162,13 @@ class SubprocMarioVecEnv:
     def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
         for conn, action in zip(self.parent_conns, actions):
             conn.send(("step", int(action)))
-        results = [conn.recv() for conn in self.parent_conns]
+        results: list[Any] = [None] * self.n_envs
+        pending = set(self.parent_conns)
+        while pending:
+            ready = mp.connection.wait(pending)
+            for conn in ready:
+                results[self._conn_to_idx[conn]] = conn.recv()
+                pending.remove(conn)
         obs = np.stack([r[0] for r in results], axis=0)
         rewards = np.array([r[1] for r in results], dtype=np.float32)
         dones = np.array([r[2] for r in results], dtype=np.bool_)
@@ -195,8 +223,8 @@ class RolloutBuffer:
         c, h, w = obs_shape
         t, n = rollout_steps, num_envs
 
-        self.obs = torch.zeros((t, n, c, h, w), dtype=torch.float32)
-        self.next_obs = torch.zeros((t, n, c, h, w), dtype=torch.float32)
+        self.obs = torch.zeros((t, n, c, h, w), dtype=torch.uint8)
+        self.next_obs = torch.zeros((t, n, c, h, w), dtype=torch.uint8)
         self.aux = torch.zeros((t, n, aux_dim), dtype=torch.float32) if aux_dim > 0 else None
         self.next_aux = torch.zeros((t, n, aux_dim), dtype=torch.float32) if aux_dim > 0 else None
 
@@ -239,8 +267,8 @@ class RolloutBuffer:
         values_ext: torch.Tensor,
         values_int: torch.Tensor,
     ) -> None:
-        self.obs[t] = torch.as_tensor(obs, dtype=torch.float32)
-        self.next_obs[t] = torch.as_tensor(next_obs, dtype=torch.float32)
+        self.obs[t] = torch.as_tensor(obs, dtype=torch.uint8)
+        self.next_obs[t] = torch.as_tensor(next_obs, dtype=torch.uint8)
         if self.aux is not None and aux is not None:
             self.aux[t] = torch.as_tensor(aux, dtype=torch.float32)
         if self.next_aux is not None and next_aux is not None:
@@ -270,6 +298,7 @@ class RolloutBuffer:
         gamma_int: float,
         gae_lambda: float,
         intrinsic_adv_coef: float,
+        advantage_scale: float,
     ) -> None:
         next_value_ext = next_value_ext.detach().cpu()
         next_value_int = next_value_int.detach().cpu()
@@ -300,7 +329,7 @@ class RolloutBuffer:
 
         ext_norm = (ext_flat - ext_flat.mean()) / (ext_flat.std() + 1e-8)
         int_norm = (int_flat - int_flat.mean()) / (int_flat.std() + 1e-8)
-        combined = ext_norm + intrinsic_adv_coef * int_norm
+        combined = advantage_scale * (ext_norm + intrinsic_adv_coef * int_norm)
         self.advantages = combined.reshape(self.rollout_steps, self.num_envs)
 
     def to_rollout_data(self) -> RolloutData:
@@ -329,6 +358,10 @@ class PPOTrainer:
         self.config = config
         self.device = torch.device(config.device)
         self.metrics_logger = MetricsLogger(config.logging.logs_dir)
+
+        cpu_count = os.cpu_count() or 1
+        if self.config.ppo.num_envs < max(2, cpu_count - 2):
+            self.config.ppo.num_envs = max(2, cpu_count - 2)
 
         self._set_seeds(config.env.seed)
 
@@ -360,7 +393,7 @@ class PPOTrainer:
             env_cfg_template=config.env,
             reward_cfg=config.reward,
             env_ids=worker_env_ids,
-            start_method="spawn",
+            start_method=None,
         )
 
         init_seeds = [int(config.env.seed + i) for i in range(config.ppo.num_envs)]
@@ -438,14 +471,14 @@ class PPOTrainer:
             mask_np = 1.0 - self.prev_dones.astype(np.float32)
             mask_t = torch.as_tensor(mask_np, dtype=torch.float32, device=self.device)
 
-            obs_t = torch.as_tensor(self.obs, dtype=torch.float32, device=self.device)
+            obs_t = torch.as_tensor(self.obs, dtype=torch.float32, device=self.device).mul_(1.0 / 255.0)
             aux_t = (
                 torch.as_tensor(self.current_aux, dtype=torch.float32, device=self.device)
                 if self.current_aux is not None
                 else None
             )
 
-            with torch.no_grad():
+            with torch.inference_mode():
                 with self._autocast():
                     logits, values_ext, values_int, next_state = self.model.forward_step(
                         obs=obs_t,
@@ -460,16 +493,19 @@ class PPOTrainer:
             next_obs, rewards_ext, dones, infos = self.vec_env.step(actions.detach().cpu().numpy())
             next_aux = self._build_aux(infos)
 
-            next_obs_t = torch.as_tensor(next_obs, dtype=torch.float32, device=self.device)
+            next_obs_t = torch.as_tensor(next_obs, dtype=torch.float32, device=self.device).mul_(1.0 / 255.0)
             next_aux_t = (
                 torch.as_tensor(next_aux, dtype=torch.float32, device=self.device)
                 if next_aux is not None
                 else None
             )
-            with torch.no_grad():
+            with torch.inference_mode():
                 encoded_next = self.model.encode(next_obs_t, next_aux_t).detach()
                 rnd_pred, rnd_target = self.rnd(encoded_next)
                 rewards_int = ((rnd_pred - rnd_target) ** 2).mean(dim=1)
+                # Workers auto-reset on done; avoid rewarding novelty from reset frames.
+                done_mask_t = torch.as_tensor(1.0 - dones.astype(np.float32), dtype=torch.float32, device=self.device)
+                rewards_int = rewards_int * done_mask_t
 
             buffer.add(
                 t=t,
@@ -505,13 +541,13 @@ class PPOTrainer:
 
         mask_np = 1.0 - self.prev_dones.astype(np.float32)
         mask_t = torch.as_tensor(mask_np, dtype=torch.float32, device=self.device)
-        obs_t = torch.as_tensor(self.obs, dtype=torch.float32, device=self.device)
+        obs_t = torch.as_tensor(self.obs, dtype=torch.float32, device=self.device).mul_(1.0 / 255.0)
         aux_t = (
             torch.as_tensor(self.current_aux, dtype=torch.float32, device=self.device)
             if self.current_aux is not None
             else None
         )
-        with torch.no_grad():
+        with torch.inference_mode():
             with self._autocast():
                 _, next_value_ext, next_value_int, _ = self.model.forward_step(
                     obs=obs_t,
@@ -549,10 +585,11 @@ class PPOTrainer:
                 "returns_int": rollout.returns_int[:, env_idx].to(self.device),
                 "advantages": rollout.advantages[:, env_idx].to(self.device),
                 "masks": rollout.masks[:, env_idx].to(self.device),
+                "dones": rollout.dones[:, env_idx].to(self.device),
                 "init_state": init_state,
             }
 
-    def _ppo_update(self, rollout: RolloutData, intrinsic_coef: float) -> dict[str, float]:
+    def _ppo_update(self, rollout: RolloutData) -> dict[str, float]:
         losses: dict[str, float] = {
             "policy": 0.0,
             "value": 0.0,
@@ -574,8 +611,9 @@ class PPOTrainer:
 
                 with self._autocast():
                     for t in range(t_steps):
+                        obs_t = batch["obs"][t].to(dtype=torch.float32).mul_(1.0 / 255.0)
                         logits_t, v_ext_t, v_int_t, state = self.model.forward_step(
-                            obs=batch["obs"][t],
+                            obs=obs_t,
                             aux=batch["aux"][t] if batch["aux"] is not None else None,
                             state=state,
                             mask=batch["masks"][t],
@@ -610,19 +648,23 @@ class PPOTrainer:
                     value_loss_int = F.mse_loss(v_int, returns_int)
                     value_loss = value_loss_ext + value_loss_int
 
+                    next_obs_flat = batch["next_obs"].reshape(-1, *batch["next_obs"].shape[2:]).to(dtype=torch.float32)
+                    next_obs_flat = next_obs_flat.mul_(1.0 / 255.0)
                     encoded_next = self.model.encode(
-                        batch["next_obs"].reshape(-1, *batch["next_obs"].shape[2:]),
+                        next_obs_flat,
                         batch["next_aux"].reshape(-1, batch["next_aux"].shape[-1])
                         if batch["next_aux"] is not None
                         else None,
                     ).detach()
                     rnd_pred, rnd_target = self.rnd(encoded_next)
-                    rnd_loss = F.mse_loss(rnd_pred, rnd_target)
+                    rnd_errors = ((rnd_pred - rnd_target) ** 2).mean(dim=1)
+                    not_done = (1.0 - batch["dones"].reshape(-1)).to(self.device)
+                    rnd_loss = (rnd_errors * not_done).sum() / torch.clamp(not_done.sum(), min=1.0)
 
                     total_loss = (
                         policy_loss
                         + self.config.ppo.vf_coef * value_loss
-                        + intrinsic_coef * rnd_loss
+                        + self.config.ppo.rnd_loss_coef * rnd_loss
                         - self.config.ppo.entropy_coef * entropy
                     )
 
@@ -633,12 +675,14 @@ class PPOTrainer:
                     self.scaler.scale(total_loss).backward()
                     self.scaler.unscale_(self.optimizer)
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.ppo.max_grad_norm)
+                    torch.nn.utils.clip_grad_norm_(self.rnd.predictor.parameters(), self.config.ppo.rnd_max_grad_norm)
                     self.scaler.step(self.optimizer)
                     self.scaler.step(self.rnd_optimizer)
                     self.scaler.update()
                 else:
                     total_loss.backward()
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.ppo.max_grad_norm)
+                    torch.nn.utils.clip_grad_norm_(self.rnd.predictor.parameters(), self.config.ppo.rnd_max_grad_norm)
                     self.optimizer.step()
                     self.rnd_optimizer.step()
 
@@ -786,9 +830,10 @@ class PPOTrainer:
                     gamma_int=self.config.ppo.gamma_int,
                     gae_lambda=self.config.ppo.gae_lambda,
                     intrinsic_adv_coef=intrinsic_coef,
+                    advantage_scale=self.config.ppo.advantage_scale,
                 )
                 rollout = rollout_buffer.to_rollout_data()
-                loss_stats = self._ppo_update(rollout, intrinsic_coef=intrinsic_coef)
+                loss_stats = self._ppo_update(rollout)
 
                 avg_train_reward = float(np.mean(self.recent_rewards)) if self.recent_rewards else 0.0
                 avg_train_distance = float(np.mean(self.recent_distances)) if self.recent_distances else 0.0

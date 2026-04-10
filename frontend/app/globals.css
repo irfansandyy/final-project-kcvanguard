@@ -178,11 +178,20 @@ button:disabled {
   place-items: center;
 }
 
-.screen img {
+.screen img,
+.stream-frame {
   width: 100%;
   height: 100%;
   object-fit: contain;
   image-rendering: pixelated;
+}
+
+.stream-frame.hidden {
+  display: none;
+}
+
+.stream-frame.visible {
+  display: block;
 }
 
 .screen p {

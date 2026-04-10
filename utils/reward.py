@@ -102,6 +102,13 @@ class RewardShaper:
                 abs(dx), float(getattr(self.config, "backward_dx_clip", 6.0))
             )
 
+        # Dense forward movement signal improves PPO credit assignment between sparse "new best x" events.
+        forward_term = 0.0
+        if dx > 0.0:
+            forward_term = min(dx, float(getattr(self.config, "forward_dx_clip", 3.0))) * float(
+                getattr(self.config, "forward_movement_weight", 0.0)
+            )
+
         if delta_best <= float(getattr(self.config, "idle_progress_epsilon", 0.1)):
             self.idle_steps += 1
         else:
@@ -121,7 +128,7 @@ class RewardShaper:
                 if curr_info.get("time", curr_info.get("timer", 1)) == 0:
                     death_term += float(getattr(self.config, "timeout_penalty", 0.0))
 
-        total = progress + score_term + survival_term + stillness_term + death_term + left_term + finish_term
+        total = progress + score_term + survival_term + stillness_term + death_term + left_term + forward_term + finish_term
         total = float(np.clip(total, -self.config.max_abs_reward, self.config.max_abs_reward))
 
         self.prev_x = x
@@ -135,6 +142,6 @@ class RewardShaper:
             stillness=stillness_term,
             death=death_term,
             left_penalty=left_term,
-            jump_bonus=0.0,
+            jump_bonus=forward_term,
             finish=finish_term,
         )

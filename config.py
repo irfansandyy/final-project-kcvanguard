@@ -28,17 +28,19 @@ class EnvConfig:
 @dataclass
 class RewardConfig:
     progress_weight: float = 1.0
-    score_weight: float = 0.002
-    survival_weight: float = -0.01
-    stillness_penalty: float = -0.15
+    score_weight: float = 0.003
+    survival_weight: float = -0.002
+    stillness_penalty: float = -0.08
     death_penalty: float = -30.0
     finish_bonus: float = 200.0
     timeout_penalty: float = -10.0
-    left_movement_penalty: float = -0.03
+    left_movement_penalty: float = -0.02
+    forward_movement_weight: float = 0.04
     jump_bonus: float = 0.0
     max_abs_reward: float = 20.0
-    stillness_window: int = 45
+    stillness_window: int = 50
     progress_clip: float = 8.0
+    forward_dx_clip: float = 3.0
     idle_progress_epsilon: float = 0.1
     backward_dx_clip: float = 6.0
     transition_reset_dx_threshold: float = -50.0
@@ -50,26 +52,29 @@ class RewardConfig:
 class PPOConfig:
     num_envs: int = 16
     rollout_steps: int = 128
-    total_updates: int = 2000
-    epochs: int = 3
-    minibatches: int = 4
+    total_updates: int = 4000
+    epochs: int = 6
+    minibatches: int = 8
 
-    gamma_ext: float = 0.99
-    gamma_int: float = 0.99
-    gae_lambda: float = 0.95
+    gamma_ext: float = 0.995
+    gamma_int: float = 0.997
+    gae_lambda: float = 0.97
 
-    clip_range: float = 0.15
-    entropy_coef: float = 0.01
-    vf_coef: float = 0.5
+    clip_range: float = 0.22
+    entropy_coef: float = 0.02
+    vf_coef: float = 0.6
     max_grad_norm: float = 0.5
+    rnd_max_grad_norm: float = 1.0
 
-    lr: float = 2.5e-4
+    lr: float = 3.5e-4
     rnd_lr: float = 1.0e-4
 
-    rnd_coef_start: float = 1.0
-    rnd_coef_end: float = 0.05
-    rnd_anneal_updates: int = 1200
+    rnd_coef_start: float = 1.2
+    rnd_coef_end: float = 0.2
+    rnd_anneal_updates: int = 3000
+    rnd_loss_coef: float = 1.0
     rnd_dim: int = 256
+    advantage_scale: float = 1.4
 
     use_lstm: bool = True
     lstm_hidden: int = 256
@@ -79,7 +84,7 @@ class PPOConfig:
 
     amp: bool = True
     torch_compile: bool = False
-    target_kl: float = 0.03
+    target_kl: float = 0.012
 
     eval_interval: int = 20
     save_interval: int = 50
@@ -88,9 +93,9 @@ class PPOConfig:
 @dataclass
 class PBTConfig:
     enabled: bool = True
-    interval_updates: int = 100
+    interval_updates: int = 200
     exploit_fraction: float = 0.2
-    perturb_factors: tuple[float, ...] = (0.8, 1.2)
+    perturb_factors: tuple[float, ...] = (0.9, 1.1)
 
 
 @dataclass
@@ -158,6 +163,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rnd-coef-start", type=float, default=None)
     parser.add_argument("--rnd-coef-end", type=float, default=None)
     parser.add_argument("--rnd-anneal-updates", type=int, default=None)
+    parser.add_argument("--rnd-loss-coef", type=float, default=None)
+    parser.add_argument("--rnd-max-grad-norm", type=float, default=None)
+    parser.add_argument("--advantage-scale", type=float, default=None)
     parser.add_argument("--disable-lstm", action="store_true")
     parser.add_argument("--disable-aux", action="store_true")
     parser.add_argument("--disable-pbt", action="store_true")
@@ -217,6 +225,12 @@ def apply_overrides(config: TrainConfig, args: argparse.Namespace) -> TrainConfi
         config.ppo.rnd_coef_end = float(args.rnd_coef_end)
     if args.rnd_anneal_updates is not None:
         config.ppo.rnd_anneal_updates = max(1, int(args.rnd_anneal_updates))
+    if args.rnd_loss_coef is not None:
+        config.ppo.rnd_loss_coef = float(args.rnd_loss_coef)
+    if args.rnd_max_grad_norm is not None:
+        config.ppo.rnd_max_grad_norm = float(args.rnd_max_grad_norm)
+    if args.advantage_scale is not None:
+        config.ppo.advantage_scale = float(args.advantage_scale)
 
     if args.disable_lstm:
         config.ppo.use_lstm = False

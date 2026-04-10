@@ -15,6 +15,7 @@ import torch
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from flask_socketio import SocketIO
+from flask_socketio import emit
 from PIL import Image
 
 # Ensure project root is importable so existing training modules can be reused.
@@ -101,12 +102,18 @@ class SimulationManager:
         self.socketio = socketio
         self.project_root = project_root
         self._lock = threading.Lock()
-        self._thread: threading.Thread | None = None
+        self._thread: Any | None = None
         self._stop_event = threading.Event()
         self.state = SimulationState(run_id="")
 
     def is_running(self) -> bool:
-        return bool(self._thread and self._thread.is_alive())
+        if self._thread is None:
+            return False
+        if hasattr(self._thread, "is_alive"):
+            return bool(self._thread.is_alive())
+        if hasattr(self._thread, "dead"):
+            return not bool(self._thread.dead)
+        return False
 
     def stop(self) -> None:
         with self._lock:
@@ -125,12 +132,11 @@ class SimulationManager:
                 message="Simulation started",
                 started_at=time.time(),
             )
-            self._thread = threading.Thread(
-                target=self._run_simulation,
-                args=(config, run_id),
-                daemon=True,
+            self._thread = self.socketio.start_background_task(
+                self._run_simulation,
+                config,
+                run_id,
             )
-            self._thread.start()
             return self.state
 
     def _build_env(self, env_id: str, action_mode: str, seed: int) -> MarioEnv:
@@ -209,8 +215,8 @@ class SimulationManager:
             model = self._load_model(model_path, input_channels=4, n_actions=env.n_actions)
 
             state, _ = env.reset(seed=config.seed)
-            last_frame_at = 0.0
             frame_interval = 1.0 / max(1, config.stream_fps)
+            next_frame_deadline = time.perf_counter()
             model_state = model.initial_state(batch_size=1, device=torch.device("cpu")) if isinstance(model, MarioActorCritic) else None
             prev_done = np.array([False], dtype=np.bool_)
             last_info: dict[str, Any] = {}
@@ -250,8 +256,7 @@ class SimulationManager:
                     "progress_component": float(breakdown.progress),
                 }
 
-                now = time.time()
-                if frame is not None and now - last_frame_at >= frame_interval:
+                if frame is not None:
                     payload = {
                         "runId": run_id,
                         "step": self.state.steps,
@@ -262,7 +267,15 @@ class SimulationManager:
                         "frameBase64": _encode_frame_base64(frame),
                     }
                     self.socketio.emit("simulation_update", payload, namespace="/sim")
-                    last_frame_at = now
+
+                # Keep simulation and stream cadence aligned to target FPS.
+                next_frame_deadline += frame_interval
+                sleep_for = next_frame_deadline - time.perf_counter()
+                if sleep_for > 0:
+                    self.socketio.sleep(sleep_for)
+                else:
+                    # Yield control even when behind schedule so emits flush promptly.
+                    self.socketio.sleep(0)
 
                 if done:
                     break
@@ -296,6 +309,23 @@ def create_app() -> tuple[Flask, SocketIO, SimulationManager]:
 
     socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
     manager = SimulationManager(socketio=socketio, project_root=PROJECT_ROOT)
+
+    # Explicitly register the /sim namespace so clients can connect.
+    @socketio.on("connect", namespace="/sim")
+    def sim_connect() -> None:
+        emit(
+            "simulation_status",
+            {
+                "status": manager.state.status,
+                "runId": manager.state.run_id,
+                "running": manager.is_running(),
+            },
+            namespace="/sim",
+        )
+
+    @socketio.on("disconnect", namespace="/sim")
+    def sim_disconnect() -> None:
+        return None
 
     @app.get("/api/health")
     def health() -> Any:

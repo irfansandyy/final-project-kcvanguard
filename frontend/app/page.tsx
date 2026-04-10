@@ -1,8 +1,7 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { io, Socket } from "socket.io-client";
-import Image from "next/image";
 
 import { API_BASE, fetchMeta, startSimulation, stopSimulation } from "@/lib/api";
 
@@ -50,11 +49,13 @@ export default function DashboardPage() {
   const [message, setMessage] = useState("Waiting for a run.");
   const [isBusy, setIsBusy] = useState(false);
 
-  const [frameBase64, setFrameBase64] = useState("");
+  const [hasFrame, setHasFrame] = useState(false);
   const [latest, setLatest] = useState<Point | null>(null);
   const [history, setHistory] = useState<Point[]>([]);
 
   const [error, setError] = useState("");
+  const frameImgRef = useRef<HTMLImageElement | null>(null);
+  const hasFrameRef = useRef(false);
 
   useEffect(() => {
     let socket: Socket | null = null;
@@ -83,7 +84,13 @@ export default function DashboardPage() {
         });
 
         socket.on("simulation_update", (payload: SimulationUpdate) => {
-          setFrameBase64(payload.frameBase64);
+          if (frameImgRef.current) {
+            frameImgRef.current.src = `data:image/jpeg;base64,${payload.frameBase64}`;
+          }
+          if (!hasFrameRef.current) {
+            hasFrameRef.current = true;
+            setHasFrame(true);
+          }
           setRunId(payload.runId);
           setStatus(payload.done ? "completed" : "running");
           setMessage(payload.done ? "Simulation finished." : "Simulation running.");
@@ -135,6 +142,11 @@ export default function DashboardPage() {
     setStatus("starting");
     setMessage("Starting simulation...");
     setHistory([]);
+    hasFrameRef.current = false;
+    setHasFrame(false);
+    if (frameImgRef.current) {
+      frameImgRef.current.removeAttribute("src");
+    }
 
     try {
       const started = await startSimulation({
@@ -276,18 +288,16 @@ export default function DashboardPage() {
         <section className="panel video">
           <h2>Live Simulation</h2>
           <div className="screen">
-            {frameBase64 ? (
-              <Image
-                src={`data:image/jpeg;base64,${frameBase64}`}
-                alt="Live Mario simulation"
-                fill
-                sizes="(max-width: 980px) 100vw, 70vw"
-                unoptimized
-                style={{ objectFit: "contain", imageRendering: "pixelated" }}
-              />
-            ) : (
+            <img
+              ref={frameImgRef}
+              alt="Live Mario simulation"
+              className={`stream-frame ${hasFrame ? "visible" : "hidden"}`}
+              loading="eager"
+              decoding="async"
+            />
+            {!hasFrame ? (
               <p>No stream yet. Start a simulation to view real-time gameplay.</p>
-            )}
+            ) : null}
           </div>
         </section>
 
