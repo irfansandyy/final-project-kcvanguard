@@ -1,7 +1,7 @@
 .venv
 __pycache__
 rom
-outputs/checkpoints
+outputs
 backend/__pycache__
 frontend/node_modules
 frontend/.next
