@@ -1,9 +1,14 @@
 .venv
 __pycache__
 rom
-outputs
 backend/__pycache__
 frontend/node_modules
 frontend/.next
 frontend/out
 frontend/.pnpm-store
+outputs/*
+!outputs/checkpoints/
+outputs/checkpoints/*
+!outputs/checkpoints/best_overall.pt
+!outputs/checkpoints/gen_0400_best.pt
+!outputs/checkpoints/update_03900.pt
